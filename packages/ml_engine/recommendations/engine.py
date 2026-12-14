@@ -16,6 +16,7 @@ Prinsip Utama (ADR-003):
 =============================================================================
 """
 
+import re
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -24,10 +25,14 @@ import pandas as pd
 from scipy import stats
 
 from profiling.profiler import DatasetProfile
+from profiling.text_profiler import profile_text
 from detection.missing_detector import detect_missing
 from detection.outlier_detector import detect_outliers
 from detection.imbalance_detector import detect_imbalance
 from detection.leakage_detector import detect_leakage
+
+_URL_PATTERN = re.compile(r"https?://\S+|www\.\S+")
+_HTML_PATTERN = re.compile(r"<[^>]+>")
 
 
 # =============================================================================
@@ -529,22 +534,225 @@ def _recommend_target_outliers(
 
 
 # =============================================================================
-# 7. FUNGSI UTAMA GENERASI REKOMENDASI
+# 7B. REKOMENDASI NLP / SENTIMENT ANALYSIS (PHASE 9.3)
+# =============================================================================
+
+def _detect_urls_and_html(series: pd.Series) -> tuple[bool, bool]:
+    """Detect whether any text entries contain URLs or HTML tags."""
+    sample = series.dropna().astype(str).head(2000)
+    has_urls = any(_URL_PATTERN.search(text) is not None for text in sample)
+    has_html = any(_HTML_PATTERN.search(text) is not None for text in sample)
+    return has_urls, has_html
+
+
+def _recommend_text_cleaning(
+    column: str,
+    uppercase_ratio: float,
+    punctuation_ratio: float,
+    has_urls: bool,
+    has_html: bool,
+) -> Recommendation:
+    """Evidence-based recommendation for text cleaning strategy."""
+    evidence = [
+        f"uppercase_ratio={round(uppercase_ratio, 4)}",
+        f"punctuation_ratio={round(punctuation_ratio, 4)}",
+        f"urls_detected={has_urls}",
+        f"html_detected={has_html}",
+    ]
+
+    if uppercase_ratio > 0.15 or punctuation_ratio > 0.10 or has_urls or has_html:
+        action = "full_text_clean"
+        confidence = 0.88
+        score = 84.0
+        rationale = (
+            f"Kolom teks '{column}' mengandung noise permukaan signifikan "
+            f"(uppercase={round(uppercase_ratio * 100, 1)}%, punctuation={round(punctuation_ratio * 100, 1)}%, "
+            f"URL={has_urls}, HTML={has_html}). Pembersihan penuh (lowercase + hapus URL/HTML/karakter khusus) "
+            "mengurangi fragmentasi kosakata."
+        )
+        alternatives = ["basic_lowercase", "leave_unchanged"]
+    else:
+        action = "basic_lowercase"
+        confidence = 0.78
+        score = 74.0
+        rationale = (
+            f"Kolom teks '{column}' relatif bersih dari URL, HTML, dan tanda baca berlebih. "
+            "Normalisasi huruf kecil sederhana (basic_lowercase) sudah memadai untuk menyatukan token."
+        )
+        alternatives = ["full_text_clean", "leave_unchanged"]
+
+    return Recommendation(
+        id=str(uuid.uuid4()),
+        category="text_cleaning",
+        column=column,
+        recommended_action=action,
+        confidence=confidence,
+        score=score,
+        evidence=evidence,
+        rationale=rationale,
+        alternatives=alternatives,
+    )
+
+
+def _recommend_text_vectorization(
+    column: str,
+    vocab_size: int,
+    avg_token_count: float,
+    lexical_richness: float,
+) -> Recommendation:
+    """Evidence-based recommendation for text vectorization strategy."""
+    evidence = [
+        f"vocab_size={vocab_size}",
+        f"avg_token_count={round(avg_token_count, 2)}",
+        f"lexical_richness={round(lexical_richness, 4)}",
+    ]
+
+    if avg_token_count < 15.0 and lexical_richness > 0.65:
+        action = "char_ngram_tfidf"
+        confidence = 0.84
+        score = 81.0
+        rationale = (
+            f"Dokumen pada '{column}' cenderung pendek (rata-rata {round(avg_token_count, 1)} token) "
+            f"dengan keragaman leksikal tinggi (lexical_richness={round(lexical_richness, 2)}). "
+            "Character n-gram TF-IDF (char_wb 3-5) lebih tangguh terhadap typo, slang, dan kosakata jarang."
+        )
+        alternatives = ["sublinear_tfidf", "standard_tfidf", "count_vectorizer"]
+    elif vocab_size > 1000 and avg_token_count >= 15.0:
+        action = "sublinear_tfidf"
+        confidence = 0.86
+        score = 83.0
+        rationale = (
+            f"Korpus '{column}' memiliki kosakata luas ({vocab_size} token unik) dan dokumen cukup panjang "
+            f"(rata-rata {round(avg_token_count, 1)} token). Sublinear TF-IDF (1 + log(tf)) meredam dominasi kata berulang."
+        )
+        alternatives = ["standard_tfidf", "count_vectorizer", "char_ngram_tfidf"]
+    else:
+        action = "standard_tfidf"
+        confidence = 0.77
+        score = 75.0
+        rationale = (
+            f"Korpus '{column}' berukuran kosakata moderat ({vocab_size} token unik, rata-rata {round(avg_token_count, 1)} token). "
+            "Standard TF-IDF memberikan pembobotan diskriminatif yang stabil tanpa distorsi skala berlebih."
+        )
+        alternatives = ["sublinear_tfidf", "count_vectorizer", "char_ngram_tfidf"]
+
+    return Recommendation(
+        id=str(uuid.uuid4()),
+        category="text_vectorization",
+        column=column,
+        recommended_action=action,
+        confidence=confidence,
+        score=score,
+        evidence=evidence,
+        rationale=rationale,
+        alternatives=alternatives,
+    )
+
+
+def _recommend_text_ngrams(
+    column: str,
+    vocab_size: int,
+    avg_token_count: float,
+) -> Recommendation:
+    """Evidence-based recommendation for n-gram range."""
+    evidence = [
+        f"vocab_size={vocab_size}",
+        f"avg_token_count={round(avg_token_count, 2)}",
+    ]
+
+    if vocab_size >= 500 and avg_token_count >= 10.0:
+        action = "unigram_bigram"
+        confidence = 0.83
+        score = 79.0
+        rationale = (
+            f"Ukuran kosakata ({vocab_size}) dan panjang dokumen (rata-rata {round(avg_token_count, 1)} token) "
+            "mendukung ekstraksi unigram + bigram (1, 2) untuk menangkap frasa negasi dan konteks sentimen seperti 'not good'."
+        )
+        alternatives = ["unigram_only", "char_3_5"]
+    else:
+        action = "unigram_only"
+        confidence = 0.76
+        score = 73.0
+        rationale = (
+            f"Kosakata ({vocab_size}) atau panjang dokumen ({round(avg_token_count, 1)} token) relatif ringkas. "
+            "Unigram (1, 1) mencegah sparsity berlebihan pada matriks fitur."
+        )
+        alternatives = ["unigram_bigram", "char_3_5"]
+
+    return Recommendation(
+        id=str(uuid.uuid4()),
+        category="text_ngrams",
+        column=column,
+        recommended_action=action,
+        confidence=confidence,
+        score=score,
+        evidence=evidence,
+        rationale=rationale,
+        alternatives=alternatives,
+    )
+
+
+def _recommend_text_stopwords(
+    column: str,
+    stopword_ratio: float,
+) -> Recommendation:
+    """Evidence-based recommendation for stopword filtering."""
+    evidence = [
+        f"stopword_ratio={round(stopword_ratio, 4)}",
+    ]
+
+    if stopword_ratio > 0.30:
+        action = "negation_preserving_stopwords"
+        confidence = 0.85
+        score = 80.0
+        rationale = (
+            f"Proporsi stopword pada '{column}' tinggi ({round(stopword_ratio * 100, 1)}% > 30%). "
+            "Penyaringan stopword yang mempertahankan kata negasi ('not', 'no', 'never', 'tidak', 'bukan') "
+            "menghapus noise tanpa merusak polaritas sentimen."
+        )
+        alternatives = ["keep_all_stopwords"]
+    else:
+        action = "keep_all_stopwords"
+        confidence = 0.74
+        score = 71.0
+        rationale = (
+            f"Proporsi stopword pada '{column}' rendah ({round(stopword_ratio * 100, 1)}% <= 30%). "
+            "Mempertahankan seluruh token menjaga konteks kalimat pendek dan frasa ekspresif."
+        )
+        alternatives = ["negation_preserving_stopwords"]
+
+    return Recommendation(
+        id=str(uuid.uuid4()),
+        category="text_stopwords",
+        column=column,
+        recommended_action=action,
+        confidence=confidence,
+        score=score,
+        evidence=evidence,
+        rationale=rationale,
+        alternatives=alternatives,
+    )
+
+
+# =============================================================================
+# 8. FUNGSI UTAMA GENERASI REKOMENDASI
 # =============================================================================
 
 def generate_recommendations(
     df: pd.DataFrame,
     profile: DatasetProfile,
     task_type: str = "classification",
+    text_profile: dict[str, Any] | None = None,
 ) -> list[Recommendation]:
     """
     Fungsi Utama: Menghasilkan seluruh daftar rekomendasi preprocessing untuk dataset
-    secara task-aware (membedakan klasifikasi vs regresi).
+    secara task-aware (membedakan klasifikasi, regresi, dan analisis sentimen / NLP).
 
     Args:
         df: Dataframe dataset asli (read-only).
         profile: Objek DatasetProfile hasil profiling.
-        task_type: Jenis task ("classification" atau "regression"). Defaults to "classification".
+        task_type: Jenis task ("classification", "regression", atau "sentiment_analysis").
+        text_profile: Profil leksikal opsional hasil profile_text().
 
     Returns:
         Daftar objek Recommendation yang diurutkan dari skor tertinggi ke terendah.
@@ -553,12 +761,34 @@ def generate_recommendations(
     feature_map = {f.name: f for f in profile.features}
     feature_dtypes = {f.name: f.dtype for f in profile.features}
 
+    resolved_text_profile = text_profile if text_profile is not None else getattr(profile, "text_profile", None)
+
+    # Identifikasi kolom teks untuk NLP / sentiment analysis
+    text_columns: list[str] = [f.name for f in profile.features if f.dtype == "text" and not f.constant]
+    if isinstance(resolved_text_profile, dict):
+        tp_col = resolved_text_profile.get("text_column")
+        if tp_col and tp_col in df.columns and tp_col not in text_columns:
+            text_columns.append(tp_col)
+    if not text_columns and task_type in ("sentiment_analysis", "nlp"):
+        for col in df.columns:
+            if col != profile.target and (
+                df[col].dtype == object or isinstance(df[col].dtype, pd.StringDtype)
+            ):
+                text_columns.append(col)
+                break
+    text_col_set = set(text_columns)
+
     # 0. Deteksi Kebocoran Data (Data Leakage) — Prioritas Tertinggi
+    # Kecualikan kolom teks bebas agar ulasan unik tidak salah dideteksi sebagai ID
     if profile.target:
+        non_text_feature_dtypes = {
+            name: dt for name, dt in feature_dtypes.items()
+            if dt != "text" and name not in text_col_set
+        }
         leakage_reports = detect_leakage(
             df=df,
             target_column=profile.target,
-            feature_dtypes=feature_dtypes,
+            feature_dtypes=non_text_feature_dtypes,
         )
         for lr in leakage_reports:
             rec = _recommend_leakage(
@@ -576,6 +806,8 @@ def generate_recommendations(
     # 1. Analisis Nilai Kosong (Missing Values)
     missing_reports = detect_missing(df, profile.features)
     for report in missing_reports:
+        if report.column in text_col_set:
+            continue
         f = feature_map[report.column]
         if report.dtype == "numeric":
             rec = _recommend_missing_numeric(
@@ -596,9 +828,11 @@ def generate_recommendations(
             continue
         recommendations.append(rec)
 
-    # 2. Analisis Outlier
+    # 2. Analisis Outlier (Hanya kolom numerik — dilarang untuk kolom teks)
     outlier_reports = detect_outliers(df, profile.features)
     for report in outlier_reports:
+        if report.column in text_col_set or feature_dtypes.get(report.column) == "text":
+            continue
         rec = _recommend_outlier(
             column=report.column,
             outlier_rate_iqr=report.outlier_rate_iqr,
@@ -609,6 +843,8 @@ def generate_recommendations(
 
     # 3. Analisis Encoding Kategori
     for f in profile.features:
+        if f.name in text_col_set:
+            continue
         if f.dtype in ("categorical", "boolean") and not f.constant:
             rec = _recommend_encoding(
                 column=f.name,
@@ -617,8 +853,10 @@ def generate_recommendations(
             )
             recommendations.append(rec)
 
-    # 4. Analisis Scaling Angka
+    # 4. Analisis Scaling Angka (Hanya kolom numerik — dilarang untuk kolom teks)
     for f in profile.features:
+        if f.name in text_col_set:
+            continue
         if f.dtype == "numeric" and not f.constant:
             feature_range = (f.max - f.min) if (f.max is not None and f.min is not None) else None
             rec = _recommend_scaling(
@@ -628,6 +866,76 @@ def generate_recommendations(
                 feature_range=feature_range,
             )
             recommendations.append(rec)
+
+    # 4b. Analisis Preprocessing Teks (NLP / Sentiment Analysis)
+    has_nlp_signal = (
+        task_type in ("sentiment_analysis", "nlp")
+        or resolved_text_profile is not None
+        or bool(text_columns)
+    )
+    if has_nlp_signal and text_columns:
+        for col in text_columns:
+            if (
+                isinstance(resolved_text_profile, dict)
+                and (
+                    resolved_text_profile.get("text_column") == col
+                    or (len(text_columns) == 1 and "text_column" not in resolved_text_profile)
+                )
+            ):
+                tp = resolved_text_profile
+            elif col in df.columns:
+                tp = profile_text(df, col, profile.target or None)
+            else:
+                continue
+
+            uppercase_ratio = float(tp.get("uppercase_ratio", 0.0))
+            punctuation_ratio = float(tp.get("punctuation_ratio", 0.0))
+            vocab_size = int(tp.get("vocab_size", 0))
+            lexical_richness = float(tp.get("lexical_richness", 0.0))
+            stopword_ratio = float(tp.get("stopword_ratio", 0.0))
+            token_stats = tp.get("token_stats") or {}
+            avg_token_count = float(
+                token_stats.get("mean", tp.get("avg_token_count", 0.0))
+            )
+
+            if "has_urls" in tp or "has_html" in tp:
+                has_urls = bool(tp.get("has_urls", False))
+                has_html = bool(tp.get("has_html", False))
+            elif col in df.columns:
+                has_urls, has_html = _detect_urls_and_html(df[col])
+            else:
+                has_urls, has_html = False, False
+
+            recommendations.append(
+                _recommend_text_cleaning(
+                    column=col,
+                    uppercase_ratio=uppercase_ratio,
+                    punctuation_ratio=punctuation_ratio,
+                    has_urls=has_urls,
+                    has_html=has_html,
+                )
+            )
+            recommendations.append(
+                _recommend_text_vectorization(
+                    column=col,
+                    vocab_size=vocab_size,
+                    avg_token_count=avg_token_count,
+                    lexical_richness=lexical_richness,
+                )
+            )
+            recommendations.append(
+                _recommend_text_ngrams(
+                    column=col,
+                    vocab_size=vocab_size,
+                    avg_token_count=avg_token_count,
+                )
+            )
+            recommendations.append(
+                _recommend_text_stopwords(
+                    column=col,
+                    stopword_ratio=stopword_ratio,
+                )
+            )
 
     # 5. Analisis Target Spesifik Task (Task-Aware Processing)
     if task_type == "regression":

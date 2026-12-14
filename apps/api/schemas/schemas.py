@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 # ---------------------------------------------------------------------------
@@ -94,6 +94,7 @@ class DecisionIn(BaseModel):
     selected_action: str
     rationale: str | None = None
     status: str = "accepted"
+    project_id: str | None = None
 
 
 class WorkflowDecisionOut(BaseModel):
@@ -187,11 +188,12 @@ class ExperimentOut(BaseModel):
 
 
 class HyperparameterTuneCreate(BaseModel):
-    model_name: str
-    n_trials: int = 10
+    model_name: str = "random_forest"
+    n_trials: int = Field(10, ge=1, le=200)
     random_seed: int = 42
-    cv_folds: int = 5
-    primary_metric: str = "f1_weighted"
+    cv_folds: int = Field(5, ge=2, le=20)
+    primary_metric: str | None = None
+    enable_feature_engineering: bool = False
 
 
 class HyperparameterTuneResultOut(BaseModel):
@@ -421,4 +423,56 @@ class MetaTrainOut(BaseModel):
     total_samples: int
     features_used: list[str]
     test_r2_score: float | None = None
+    message: str
+
+
+# ---------------------------------------------------------------------------
+# Phase 9.7: Text & Vocabulary Drift Monitoring Schemas
+# ---------------------------------------------------------------------------
+
+class OovTokenItem(BaseModel):
+    token: str
+    count: int
+
+
+class TokenLengthDriftOut(BaseModel):
+    ks_statistic: float
+    p_value: float
+    baseline_mean_tokens: float
+    current_mean_tokens: float
+    drifted: bool
+
+
+class SentimentDistributionPsiOut(BaseModel):
+    psi_score: float
+    baseline_proportions: dict[str, float]
+    current_proportions: dict[str, float]
+    drifted: bool
+
+
+class TextDriftReportOut(BaseModel):
+    project_id: str
+    status: Literal["INSUFFICIENT_DATA", "HEALTHY", "WARNING", "DRIFT_DETECTED"]
+    total_predictions_logged: int
+    min_required: int = 5
+    text_column: str
+    vocab_source: Literal["pipeline_vectorizer", "baseline_csv"]
+    baseline_vocab_size: int
+    oov_rate: float
+    oov_threshold: float = 0.15
+    top_oov_tokens: list[OovTokenItem]
+    token_length_drift: TokenLengthDriftOut
+    sentiment_distribution_psi: SentimentDistributionPsiOut
+    last_prediction_at: str | None = None
+
+
+class TextDriftSimulateRequest(BaseModel):
+    drift_type: Literal["normal", "oov_shift", "length_shift", "sentiment_shift"] = "normal"
+    samples: int = Field(default=30, ge=5, le=200)
+
+
+class TextDriftSimulateOut(BaseModel):
+    status: str = "success"
+    simulated_samples: int
+    drift_type: Literal["normal", "oov_shift", "length_shift", "sentiment_shift"]
     message: str
