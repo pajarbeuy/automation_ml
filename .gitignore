@@ -1,6 +1,4 @@
-# ==========================================
-# 1. Machine Learning & Experiment Artifacts
-# ==========================================
+# Machine learning & experiment artifacts
 mlartifacts/
 mlruns/
 *.pkl
@@ -10,26 +8,20 @@ mlruns/
 *.pth
 *.h5
 
-# ==========================================
-# 2. Local Databases & SQLite
-# ==========================================
+# Local databases & SQLite
 *.db
 *.sqlite
 *.sqlite3
 mlflow.db
 automl.db
 
-# ==========================================
-# 3. Application Storage & Uploads
-# ==========================================
-storage/
-apps/api/storage/
-!storage/**/.gitkeep
-!apps/api/storage/**/.gitkeep
+# Runtime application storage & uploads (anchored so packages/ml_engine/storage/ stays tracked)
+/storage/
+/apps/api/storage/
+!/storage/**/.gitkeep
+!/apps/api/storage/**/.gitkeep
 
-# ==========================================
-# 4. Python & Environment
-# ==========================================
+# Python & environment
 __pycache__/
 *.py[cod]
 *$py.class
@@ -44,18 +36,17 @@ env/
 *.env
 !.env.example
 
-# ==========================================
-# 5. Testing & Code Quality
-# ==========================================
+# Testing & code quality
 .pytest_cache/
 .coverage
 htmlcov/
 .mypy_cache/
 .ruff_cache/
+playwright-report/
+test-results/
+blob-report/
 
-# ==========================================
-# 6. Frontend / Node
-# ==========================================
+# Frontend / Node
 node_modules/
 dist/
 .vite/
@@ -65,25 +56,19 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 
-# ==========================================
-# 7. IDE & Editor
-# ==========================================
+# IDE & editor
 .vscode/
 .idea/
 *.swp
 *.swo
 .gemini/
 
-# ==========================================
-# 8. OS Junk & Logs
-# ==========================================
+# OS junk & logs
 .DS_Store
 Thumbs.db
 desktop.ini
 *.log
 
-# ==========================================
-# 9. Gemini Agents
-# ==========================================
+# Gemini agents
 .agents/
 rules/
