@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { Brain, Lock, Mail, User as UserIcon, Shield, ArrowRight, CheckCircle2, AlertCircle } from 'lucide-react';
-import { useAuth } from '../context/AuthContext';
+import { useAuth } from '../context/useAuth';
 import { getErrorMessage } from '../api/client';
 
 interface LocationState {
@@ -19,7 +19,7 @@ export const LoginPage: React.FC = () => {
   const [email, setEmail] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [role, setRole] = useState<'data_scientist' | 'viewer' | 'admin'>('data_scientist');
+  const [role, setRole] = useState<'data_scientist' | 'viewer'>('data_scientist');
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -167,12 +167,11 @@ export const LoginPage: React.FC = () => {
                 </label>
                 <select
                   value={role}
-                  onChange={e => setRole(e.target.value as 'data_scientist' | 'viewer' | 'admin')}
+                  onChange={e => setRole(e.target.value as 'data_scientist' | 'viewer')}
                   className="select text-sm px-3.5 py-2.5 rounded-xl border border-slate-300 bg-[#dde5ef] focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 >
                   <option value="data_scientist">Data Scientist (Full Workspace Access)</option>
                   <option value="viewer">Viewer (Read-Only Access)</option>
-                  <option value="admin">Administrator (Tenant & System Control)</option>
                 </select>
               </div>
             </>

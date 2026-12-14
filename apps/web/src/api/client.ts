@@ -12,8 +12,12 @@ import type {
   ExperimentCreate,
   CandidateSchemaResponse,
   PredictResponse,
+  WordAttributionResponse,
   DriftReportResponse,
   SimulateTrafficResponse,
+  TextDriftReportResponse,
+  TextDriftSimulationType,
+  TextDriftSimulateResponse,
   TreatmentCandidate,
   TreatmentValidationReport,
   ApplyCandidateResponse,
@@ -59,6 +63,14 @@ export function getErrorMessage(error: unknown): string {
 api.interceptors.response.use(
   response => response,
   error => {
+    if (axios.isAxiosError(error) && error.response?.status === 401) {
+      const requestUrl = String(error.config?.url ?? '');
+      if (!requestUrl.includes('/api/auth/login')) {
+        localStorage.removeItem('automl_token');
+        localStorage.removeItem('automl_user');
+        window.dispatchEvent(new Event('auth:unauthorized'));
+      }
+    }
     const msg = getErrorMessage(error);
     if (error && typeof error === 'object') {
       (error as any).userMessage = msg;
@@ -215,7 +227,14 @@ export const runExperiments = (projectId: string, data: ExperimentCreate) =>
 
 export const tuneHyperparameters = (
   projectId: string,
-  data: { model_name: string; n_trials?: number; random_seed?: number; cv_folds?: number; primary_metric?: string }
+  data: {
+    model_name: string;
+    n_trials?: number;
+    random_seed?: number;
+    cv_folds?: number;
+    primary_metric?: string;
+    enable_feature_engineering?: boolean;
+  }
 ) => api.post(`/api/projects/${projectId}/experiments/tune`, data).then(r => r.data);
 
 export const listExperiments = (projectId: string) =>
@@ -238,14 +257,78 @@ export const selectCandidate = (experimentId: string) =>
     `/api/experiments/${experimentId}/select-candidate`
   ).then(r => r.data);
 
-export const getArtifactDownloadUrl = (experimentId: string, artifactType: string) =>
-  `${import.meta.env.VITE_API_BASE_URL ?? ''}/api/experiments/${experimentId}/download/${artifactType}`;
+export interface DownloadedFile {
+  blob: Blob;
+  filename: string;
+}
 
-export const getPythonCodeDownloadUrl = (experimentId: string) =>
-  `${import.meta.env.VITE_API_BASE_URL ?? ''}/api/experiments/${experimentId}/code`;
+function extractFilenameFromDisposition(disposition: string | undefined, fallback: string): string {
+  if (!disposition) return fallback;
+  const utf8Match = /filename\*=UTF-8''([^;\n]+)/i.exec(disposition);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim().replace(/^"|"$/g, ''));
+    } catch {
+      return utf8Match[1].trim().replace(/^"|"$/g, '');
+    }
+  }
+  const match = /filename="?([^";\n]+)"?/i.exec(disposition);
+  if (match?.[1]) {
+    return match[1].trim();
+  }
+  return fallback;
+}
 
-export const getReportDownloadUrl = (projectId: string) =>
-  `${import.meta.env.VITE_API_BASE_URL ?? ''}/api/projects/${projectId}/report`;
+async function decodeBlobError(error: unknown): Promise<Error> {
+  if (axios.isAxiosError(error) && error.response?.data instanceof Blob) {
+    try {
+      const text = await error.response.data.text();
+      const parsed = JSON.parse(text);
+      if (typeof parsed?.detail === 'string') {
+        return new Error(parsed.detail);
+      }
+      if (Array.isArray(parsed?.detail)) {
+        const joined = parsed.detail
+          .map((item: any) => item.msg || item.message || JSON.stringify(item))
+          .join(', ');
+        if (joined) return new Error(joined);
+      }
+      if (typeof parsed?.message === 'string') {
+        return new Error(parsed.message);
+      }
+    } catch {
+      // Fall through to default Axios error extraction
+    }
+  }
+  return new Error(getErrorMessage(error));
+}
+
+async function downloadAuthenticatedFile(url: string, fallbackFilename: string): Promise<DownloadedFile> {
+  try {
+    const response = await api.get<Blob>(url, { responseType: 'blob' });
+    const disposition = response.headers['content-disposition'] as string | undefined;
+    const filename = extractFilenameFromDisposition(disposition, fallbackFilename);
+    return { blob: response.data, filename };
+  } catch (error) {
+    throw await decodeBlobError(error);
+  }
+}
+
+export const downloadArtifact = (experimentId: string, artifactType: string): Promise<DownloadedFile> => {
+  const fallbackMap: Record<string, string> = {
+    pipeline: 'pipeline.pkl',
+    config: 'config.json',
+    metrics: 'metrics.json',
+  };
+  const fallback = fallbackMap[artifactType] ?? `${artifactType}.bin`;
+  return downloadAuthenticatedFile(`/api/experiments/${experimentId}/download/${artifactType}`, fallback);
+};
+
+export const downloadPythonCode = (experimentId: string): Promise<DownloadedFile> =>
+  downloadAuthenticatedFile(`/api/experiments/${experimentId}/code`, `pipeline_${experimentId.slice(0, 8)}.py`);
+
+export const downloadProjectReport = (projectId: string): Promise<DownloadedFile> =>
+  downloadAuthenticatedFile(`/api/projects/${projectId}/report`, `automl_report_${projectId.slice(0, 8)}.html`);
 
 // ─── AI Assistant ─────────────────────────────────────────────
 export const explainRecommendation = (recData: Record<string, unknown>) =>
@@ -264,14 +347,22 @@ export const getCandidateSchema = (projectId: string) =>
 export const predictSingle = (projectId: string, features: Record<string, any>) =>
   api.post<PredictResponse>(`/api/projects/${projectId}/predict`, { features }).then(r => r.data);
 
-export const predictBatchCsv = (projectId: string, file: File) => {
+export const predictBatchCsv = async (projectId: string, file: File): Promise<Blob> => {
   const formData = new FormData();
   formData.append('file', file);
-  return api.post(`/api/projects/${projectId}/predict/batch-csv`, formData, {
-    headers: { 'Content-Type': 'multipart/form-data' },
-    responseType: 'blob',
-  }).then(r => r.data);
+  try {
+    const response = await api.post<Blob>(`/api/projects/${projectId}/predict/batch-csv`, formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      responseType: 'blob',
+    });
+    return response.data;
+  } catch (error) {
+    throw await decodeBlobError(error);
+  }
 };
+
+export const getWordAttribution = (projectId: string) =>
+  api.get<WordAttributionResponse>(`/api/projects/${projectId}/word-attribution`).then(r => r.data);
 
 // ─── Model Drift Monitoring ──────────────────────────────────
 export const getProjectDrift = (projectId: string) =>
@@ -282,5 +373,18 @@ export const simulateDriftTraffic = (projectId: string, driftType: 'normal' | 'd
 
 export const clearDriftLogs = (projectId: string) =>
   api.delete<{ status: string; deleted_count: number; message: string }>(`/api/projects/${projectId}/drift/logs`).then(r => r.data);
+
+export const getTextDrift = (projectId: string) =>
+  api.get<TextDriftReportResponse>(`/api/projects/${projectId}/drift/text`).then(r => r.data);
+
+export const simulateTextDrift = (
+  projectId: string,
+  driftType: TextDriftSimulationType = 'normal',
+  samples = 30,
+) =>
+  api.post<TextDriftSimulateResponse>(`/api/projects/${projectId}/drift/text/simulate`, {
+    drift_type: driftType,
+    samples,
+  }).then(r => r.data);
 
 export default api;

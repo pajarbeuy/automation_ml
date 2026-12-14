@@ -1,18 +1,19 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import {
   Trophy, Download, RefreshCw, AlertCircle, CheckCircle2,
   Clock, BarChart2, ArrowLeft, Cpu, Box, FileText, Code, Activity,
-  Play, Upload, Copy, Check, Sparkles, Terminal, Send,
+  Play, Upload, Copy, Check, Sparkles, Terminal, Send, MessageSquare,
 } from 'lucide-react';
 import {
   ScatterChart, Scatter, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, ReferenceLine,
 } from 'recharts';
 import {
-  getProject, getExperiment, getConfusionMatrix, getResiduals, getArtifactDownloadUrl,
-  getPythonCodeDownloadUrl, getReportDownloadUrl, getCandidateSchema, predictSingle, predictBatchCsv,
+  getProject, getExperiment, getConfusionMatrix, getResiduals,
+  downloadArtifact, downloadPythonCode, downloadProjectReport,
+  getCandidateSchema, predictSingle, predictBatchCsv, getWordAttribution, getErrorMessage,
 } from '../api/client';
-import type { Project, Experiment, CandidateSchemaResponse, PredictionResult } from '../types';
+import type { Project, Experiment, CandidateSchemaResponse, PredictionResult, WordAttributionResponse } from '../types';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -37,6 +38,17 @@ function fmtTime(seconds: number | null): string {
   if (seconds === null) return '—';
   if (seconds < 60) return `${seconds.toFixed(1)}s`;
   return `${Math.floor(seconds / 60)}m ${(seconds % 60).toFixed(0)}s`;
+}
+
+function triggerBlobDownload(blob: Blob, filename: string) {
+  const url = window.URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => window.URL.revokeObjectURL(url), 1000);
 }
 
 // ─── Confusion Matrix Heatmap ──────────────────────────────────────────────────
@@ -206,11 +218,17 @@ export function ResultPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [downloading, setDownloading] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+
+  // ── Global Word Attribution (Sentiment Analysis) ──
+  const [wordAttribution, setWordAttribution] = useState<WordAttributionResponse | null>(null);
+  const [wordAttrLoading, setWordAttrLoading] = useState(true);
+  const [wordAttrError, setWordAttrError] = useState<string | null>(null);
 
   // ── Serving & Live Prediction States ──
   const [servingTab, setServingTab] = useState<'single' | 'batch' | 'api'>('single');
   const [candidateSchema, setCandidateSchema] = useState<CandidateSchemaResponse | null>(null);
-  const [schemaLoading, setSchemaLoading] = useState(false);
+  const [schemaLoading, setSchemaLoading] = useState(true);
   const [singleInputs, setSingleInputs] = useState<Record<string, any>>({});
   const [predicting, setPredicting] = useState(false);
   const [predictionResult, setPredictionResult] = useState<PredictionResult | null>(null);
@@ -223,56 +241,109 @@ export function ResultPage() {
 
   const [copiedSnippet, setCopiedSnippet] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
+  useEffect(() => {
     if (!projectId) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const proj = await getProject(projectId);
-      setProject(proj);
+    let active = true;
+    (async () => {
+      try {
+        const proj = await getProject(projectId);
+        if (!active) return;
+        setProject(proj);
+        setError(null);
 
-      const candidateId = getCandidateId(proj);
-      if (!candidateId) {
-        setLoading(false);
-        return;
+        const candidateId = getCandidateId(proj);
+        if (!candidateId) {
+          setLoading(false);
+          return;
+        }
+
+        const [exp, cm, res] = await Promise.all([
+          getExperiment(candidateId),
+          getConfusionMatrix(candidateId).catch(() => null),
+          getResiduals(candidateId).catch(() => null),
+        ]);
+        if (!active) return;
+        setExperiment(exp);
+        setConfusionMatrix(cm?.confusion_matrix ?? null);
+        setResidualData(res?.residual_data ?? null);
+      } catch (e: unknown) {
+        if (!active) return;
+        setError(getErrorMessage(e));
+      } finally {
+        if (active) setLoading(false);
       }
-
-      const [exp, cm, res] = await Promise.all([
-        getExperiment(candidateId),
-        getConfusionMatrix(candidateId).catch(() => null),
-        getResiduals(candidateId).catch(() => null),
-      ]);
-      setExperiment(exp);
-      setConfusionMatrix(cm?.confusion_matrix ?? null);
-      setResidualData(res?.residual_data ?? null);
-    } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : 'Failed to load results');
-    } finally {
-      setLoading(false);
-    }
+    })();
+    return () => { active = false; };
   }, [projectId]);
 
-  useEffect(() => { load(); }, [load]);
+  const experimentId = experiment?.id;
+  const isSentimentTask = project?.task_type === 'sentiment_analysis' || project?.task_type === 'nlp';
 
   useEffect(() => {
-    if (!projectId || !experiment) return;
-    setSchemaLoading(true);
-    getCandidateSchema(projectId)
-      .then(res => {
+    if (!projectId || !experimentId) return;
+    let active = true;
+    (async () => {
+      try {
+        const res = await getCandidateSchema(projectId);
+        if (!active) return;
         setCandidateSchema(res);
         const initial: Record<string, any> = {};
         res.features.forEach(f => {
           if (f.dtype === 'numeric') {
             initial[f.name] = f.mean !== null && f.mean !== undefined ? f.mean : (f.min ?? 0);
+          } else if (f.dtype === 'text') {
+            initial[f.name] = f.example_value ?? '';
           } else {
             initial[f.name] = f.categories?.[0] ?? f.example_value ?? '';
           }
         });
         setSingleInputs(initial);
-      })
-      .catch(() => {})
-      .finally(() => setSchemaLoading(false));
-  }, [projectId, experiment?.id]);
+      } catch {
+        // Non-fatal schema fetch failure
+      } finally {
+        if (active) setSchemaLoading(false);
+      }
+    })();
+    return () => { active = false; };
+  }, [projectId, experimentId]);
+
+  useEffect(() => {
+    if (!projectId || !experimentId || !isSentimentTask) return;
+    let active = true;
+    (async () => {
+      try {
+        const data = await getWordAttribution(projectId);
+        if (!active) return;
+        setWordAttribution(data);
+        setWordAttrError(null);
+      } catch (err: unknown) {
+        if (!active) return;
+        setWordAttrError(getErrorMessage(err));
+      } finally {
+        if (active) setWordAttrLoading(false);
+      }
+    })();
+    return () => { active = false; };
+  }, [projectId, experimentId, isSentimentTask]);
+
+  const buildParsedFeatures = (): Record<string, any> => {
+    const parsedFeatures: Record<string, any> = {};
+    candidateSchema?.features.forEach(f => {
+      const val = singleInputs[f.name];
+      if (f.dtype === 'numeric') {
+        const strVal = val === null || val === undefined ? '' : String(val).trim();
+        if (strVal === '') {
+          parsedFeatures[f.name] = null;
+        } else {
+          const numVal = Number(strVal);
+          parsedFeatures[f.name] = isNaN(numVal) ? null : numVal;
+        }
+      } else {
+        parsedFeatures[f.name] = val;
+      }
+    });
+    return parsedFeatures;
+  };
 
   const handleSinglePredict = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -280,21 +351,11 @@ export function ResultPage() {
     setPredicting(true);
     setPredictError(null);
     try {
-      const parsedFeatures: Record<string, any> = {};
-      candidateSchema?.features.forEach(f => {
-        const val = singleInputs[f.name];
-        if (f.dtype === 'numeric') {
-          parsedFeatures[f.name] = val === '' || isNaN(Number(val)) ? 0 : Number(val);
-        } else {
-          parsedFeatures[f.name] = val;
-        }
-      });
+      const parsedFeatures = buildParsedFeatures();
       const res = await predictSingle(projectId, parsedFeatures);
       setPredictionResult(res.result ?? null);
     } catch (err: unknown) {
-      const msg = (err as { response?: { data?: { detail?: string } }; message?: string })
-        ?.response?.data?.detail ?? (err as Error)?.message ?? 'Prediction failed';
-      setPredictError(msg);
+      setPredictError(getErrorMessage(err));
     } finally {
       setPredicting(false);
     }
@@ -307,19 +368,10 @@ export function ResultPage() {
     setBatchSuccess(false);
     try {
       const blob = await predictBatchCsv(projectId, batchFile);
-      const url = window.URL.createObjectURL(blob as Blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `predicted_${batchFile.name}`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, `predicted_${batchFile.name}`);
       setBatchSuccess(true);
     } catch (err: unknown) {
-      const msg = (err as { response?: { data?: { detail?: string } }; message?: string })
-        ?.response?.data?.detail ?? (err as Error)?.message ?? 'Batch prediction failed';
-      setBatchError(msg);
+      setBatchError(getErrorMessage(err));
     } finally {
       setBatchPredicting(false);
     }
@@ -331,14 +383,46 @@ export function ResultPage() {
     setTimeout(() => setCopiedSnippet(null), 2000);
   };
 
-  const handleDownload = (artifactType: string) => {
+  const handleDownload = async (artifactType: string) => {
     if (!experiment) return;
     setDownloading(artifactType);
-    const url = getArtifactDownloadUrl(experiment.id, artifactType);
-    const a = document.createElement('a');
-    a.href = url;
-    a.click();
-    setTimeout(() => setDownloading(null), 1500);
+    setDownloadError(null);
+    try {
+      const { blob, filename } = await downloadArtifact(experiment.id, artifactType);
+      triggerBlobDownload(blob, filename);
+    } catch (err: unknown) {
+      setDownloadError(getErrorMessage(err));
+    } finally {
+      setDownloading(null);
+    }
+  };
+
+  const handleDownloadPythonCode = async () => {
+    if (!experiment) return;
+    setDownloading('code');
+    setDownloadError(null);
+    try {
+      const { blob, filename } = await downloadPythonCode(experiment.id);
+      triggerBlobDownload(blob, filename);
+    } catch (err: unknown) {
+      setDownloadError(getErrorMessage(err));
+    } finally {
+      setDownloading(null);
+    }
+  };
+
+  const handleDownloadReport = async () => {
+    if (!projectId) return;
+    setDownloading('report');
+    setDownloadError(null);
+    try {
+      const { blob, filename } = await downloadProjectReport(projectId);
+      triggerBlobDownload(blob, filename);
+    } catch (err: unknown) {
+      setDownloadError(getErrorMessage(err));
+    } finally {
+      setDownloading(null);
+    }
   };
 
   // ── Loading ──
@@ -394,6 +478,8 @@ export function ResultPage() {
   }
 
   const isRegression = project.task_type === 'regression';
+  const isSentiment = project.task_type === 'sentiment_analysis' || project.task_type === 'nlp';
+  const taskLabel = isRegression ? 'Regression' : isSentiment ? 'Sentiment Analysis' : 'Classification';
 
   const metrics = isRegression ? {
     r2: getMetric(experiment, 'r2'),
@@ -417,7 +503,7 @@ export function ResultPage() {
       <div className="page-header">
         <Trophy size={22} style={{ color: '#f59e0b' }} />
         <div>
-          <h1 className="page-title">Final Result ({isRegression ? 'Regression' : 'Classification'})</h1>
+          <h1 className="page-title">Final Result ({taskLabel})</h1>
           <p className="page-subtitle">Selected candidate model &amp; validation summary</p>
         </div>
       </div>
@@ -524,6 +610,121 @@ export function ResultPage() {
         )}
       </div>
 
+      {/* Global Word Attribution (Sentiment Analysis) */}
+      {isSentiment && (
+        <div className="card animate-slide-up" style={{ marginTop: '1.5rem' }}>
+          <div className="section-title" style={{ marginBottom: '0.75rem' }}>
+            <MessageSquare size={14} /> Global Word Attribution (Top Sentiment Drivers)
+          </div>
+          <p style={{ color: 'var(--text-secondary)', fontSize: '0.8rem', marginBottom: '1rem' }}>
+            Kata dan frasa paling berpengaruh secara global dalam model sentimen kandidat.
+          </p>
+
+          {wordAttrLoading && (
+            <div style={{ padding: '1.5rem', textAlign: 'center', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+              <RefreshCw size={14} className="animate-spin" style={{ display: 'inline', marginRight: 6 }} />
+              Memuat atribusi kata…
+            </div>
+          )}
+
+          {!wordAttrLoading && wordAttrError && (
+            <div className="alert alert-error" style={{ fontSize: '0.8rem' }}>
+              <AlertCircle size={14} />
+              {wordAttrError}
+            </div>
+          )}
+
+          {!wordAttrLoading && !wordAttrError && wordAttribution && (
+            wordAttribution.positive.length === 0 && wordAttribution.negative.length === 0 ? (
+              <div className="empty-state" style={{ padding: '1.5rem' }}>
+                <AlertCircle size={22} style={{ marginBottom: '0.4rem', opacity: 0.5 }} />
+                <p style={{ fontSize: '0.85rem' }}>Word attribution weights are not available for this model.</p>
+              </div>
+            ) : (
+              <div className="grid-2" style={{ gap: '1rem' }}>
+                <div style={{
+                  background: 'var(--bg-inset)',
+                  borderRadius: 10,
+                  padding: '1rem',
+                  border: '1px solid rgba(16, 185, 129, 0.25)',
+                }}>
+                  <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#059669', marginBottom: '0.65rem', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                    Top Positive Words ({wordAttribution.positive.length})
+                  </div>
+                  {wordAttribution.positive.length === 0 ? (
+                    <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>No positive weights available.</div>
+                  ) : (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                      {wordAttribution.positive.map((item, idx) => (
+                        <span
+                          key={`${item.word}-${idx}`}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '0.3rem',
+                            padding: '4px 10px',
+                            borderRadius: 8,
+                            fontSize: '0.76rem',
+                            fontWeight: 600,
+                            background: 'rgba(16, 185, 129, 0.14)',
+                            color: '#047857',
+                            border: '1px solid rgba(16, 185, 129, 0.3)',
+                          }}
+                        >
+                          <span>{item.word}</span>
+                          <span style={{ fontSize: '0.68rem', opacity: 0.85 }}>
+                            +{item.weight.toFixed(2)}
+                          </span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div style={{
+                  background: 'var(--bg-inset)',
+                  borderRadius: 10,
+                  padding: '1rem',
+                  border: '1px solid rgba(239, 68, 68, 0.25)',
+                }}>
+                  <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#dc2626', marginBottom: '0.65rem', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                    Top Negative Words ({wordAttribution.negative.length})
+                  </div>
+                  {wordAttribution.negative.length === 0 ? (
+                    <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>No negative weights available.</div>
+                  ) : (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                      {wordAttribution.negative.map((item, idx) => (
+                        <span
+                          key={`${item.word}-${idx}`}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '0.3rem',
+                            padding: '4px 10px',
+                            borderRadius: 8,
+                            fontSize: '0.76rem',
+                            fontWeight: 600,
+                            background: 'rgba(239, 68, 68, 0.12)',
+                            color: '#b91c1c',
+                            border: '1px solid rgba(239, 68, 68, 0.3)',
+                          }}
+                        >
+                          <span>{item.word}</span>
+                          <span style={{ fontSize: '0.68rem', opacity: 0.85 }}>
+                            {item.weight.toFixed(2)}
+                          </span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )
+          )}
+        </div>
+      )}
+
       {/* ─── LIVE MODEL SERVING & INFERENCE PLAYGROUND ─── */}
       <div className="card animate-slide-up" style={{ marginTop: '1.5rem', border: '1px solid rgba(99, 102, 241, 0.3)' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem', flexWrap: 'wrap', gap: '0.5rem' }}>
@@ -588,12 +789,33 @@ export function ResultPage() {
                   marginBottom: '1.25rem',
                 }}>
                   {candidateSchema.features.map(f => (
-                    <div key={f.name} style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                    <div
+                      key={f.name}
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '0.35rem',
+                        gridColumn: f.dtype === 'text' ? '1 / -1' : undefined,
+                      }}
+                    >
                       <label style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-secondary)', display: 'flex', justifyContent: 'space-between' }}>
                         <span>{f.name}</span>
                         <span style={{ fontSize: '0.65rem', opacity: 0.7 }}>{f.dtype}</span>
                       </label>
-                      {f.dtype === 'categorical' && f.categories && f.categories.length > 0 ? (
+                      {f.dtype === 'text' ? (
+                        <textarea
+                          rows={3}
+                          className="form-input"
+                          style={{
+                            background: 'var(--surface-3)', border: '1px solid var(--border)',
+                            color: 'var(--text-primary)', padding: '0.6rem 0.75rem', borderRadius: 6,
+                            fontSize: '0.85rem', resize: 'vertical', width: '100%',
+                          }}
+                          value={singleInputs[f.name] ?? ''}
+                          onChange={e => setSingleInputs({ ...singleInputs, [f.name]: e.target.value })}
+                          placeholder={`Ketik teks untuk fitur "${f.name}" (misal: ulasan pelanggan baru)...`}
+                        />
+                      ) : f.dtype === 'categorical' && f.categories && f.categories.length > 0 ? (
                         <select
                           className="form-input"
                           style={{
@@ -644,7 +866,13 @@ export function ResultPage() {
                     onClick={() => {
                       const reset: Record<string, any> = {};
                       candidateSchema.features.forEach(f => {
-                        reset[f.name] = f.dtype === 'numeric' ? (f.mean ?? f.min ?? 0) : (f.categories?.[0] ?? '');
+                        if (f.dtype === 'numeric') {
+                          reset[f.name] = f.mean ?? f.min ?? 0;
+                        } else if (f.dtype === 'text') {
+                          reset[f.name] = f.example_value ?? '';
+                        } else {
+                          reset[f.name] = f.categories?.[0] ?? '';
+                        }
                       });
                       setSingleInputs(reset);
                       setPredictionResult(null);
@@ -778,37 +1006,41 @@ export function ResultPage() {
                 )}
 
                 {/* Sentiment Analysis Word Attribution Highlights */}
-                {predictionResult.contributing_words && predictionResult.contributing_words.length > 0 && (
-                  <div style={{ marginTop: '1rem', borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: '0.85rem' }}>
-                    <div style={{ fontSize: '0.74rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--text-muted)', marginBottom: '0.5rem' }}>
-                      Word Attribution &middot; Kata Pendorong Sentimen:
-                    </div>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
-                      {predictionResult.contributing_words.map((item, idx) => (
-                        <span
-                          key={idx}
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '0.3rem',
-                            padding: '3px 9px',
-                            borderRadius: '6px',
-                            fontSize: '0.75rem',
-                            fontWeight: 600,
-                            background: item.sentiment === 'positive' ? 'rgba(16, 185, 129, 0.15)' : 'rgba(239, 68, 68, 0.15)',
-                            color: item.sentiment === 'positive' ? '#10b981' : '#f87171',
-                            border: item.sentiment === 'positive' ? '1px solid rgba(16, 185, 129, 0.3)' : '1px solid rgba(239, 68, 68, 0.3)',
-                          }}
-                        >
-                          <span>{item.word}</span>
-                          <span style={{ fontSize: '0.65rem', opacity: 0.8 }}>
-                            ({item.weight > 0 ? '+' : ''}{item.weight.toFixed(2)})
+                {(() => {
+                  const localWords = predictionResult.contributing_words ?? predictionResult.word_highlights ?? [];
+                  if (localWords.length === 0) return null;
+                  return (
+                    <div style={{ marginTop: '1rem', borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: '0.85rem' }}>
+                      <div style={{ fontSize: '0.74rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--text-muted)', marginBottom: '0.5rem' }}>
+                        Word Attribution &middot; Kata Pendorong Sentimen:
+                      </div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                        {localWords.map((item, idx) => (
+                          <span
+                            key={idx}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '0.3rem',
+                              padding: '3px 9px',
+                              borderRadius: '6px',
+                              fontSize: '0.75rem',
+                              fontWeight: 600,
+                              background: item.sentiment === 'positive' ? 'rgba(16, 185, 129, 0.15)' : 'rgba(239, 68, 68, 0.15)',
+                              color: item.sentiment === 'positive' ? '#10b981' : '#f87171',
+                              border: item.sentiment === 'positive' ? '1px solid rgba(16, 185, 129, 0.3)' : '1px solid rgba(239, 68, 68, 0.3)',
+                            }}
+                          >
+                            <span>{item.word}</span>
+                            <span style={{ fontSize: '0.65rem', opacity: 0.8 }}>
+                              ({item.weight > 0 ? '+' : ''}{item.weight.toFixed(2)})
+                            </span>
                           </span>
-                        </span>
-                      ))}
+                        ))}
+                      </div>
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
               </div>
             )}
           </div>
@@ -873,61 +1105,61 @@ export function ResultPage() {
         )}
 
         {/* Tab 3: API Integration Snippets */}
-        {servingTab === 'api' && (
-          <div style={{ padding: '0.5rem 0' }}>
-            <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: '1rem' }}>
-              Integrate this candidate model directly into your external services, scripts, or microservices:
-            </p>
+        {servingTab === 'api' && (() => {
+          const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL || window.location.origin).replace(/\/$/, '');
+          const snippetFeatures = buildParsedFeatures();
+          const curlSnippet = `curl -X POST "${apiBaseUrl}/api/projects/${projectId}/predict" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer <YOUR_JWT_TOKEN>" \\\n  -d '${JSON.stringify({ features: snippetFeatures }, null, 2)}'`;
+          const pythonSnippet = `import requests\n\nurl = "${apiBaseUrl}/api/projects/${projectId}/predict"\nheaders = {\n    "Authorization": "Bearer <YOUR_JWT_TOKEN>",\n    "Content-Type": "application/json",\n}\npayload = {\n    "features": ${JSON.stringify(snippetFeatures, null, 4)}\n}\n\nresponse = requests.post(url, json=payload, headers=headers)\nprint(response.json())`;
+          return (
+            <div style={{ padding: '0.5rem 0' }}>
+              <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginBottom: '1rem' }}>
+                Integrate this candidate model directly into your external services, scripts, or microservices:
+              </p>
 
-            {/* cURL Snippet */}
-            <div style={{ marginBottom: '1.25rem' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.4rem' }}>
-                <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-secondary)' }}>cURL Command</span>
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  style={{ fontSize: '0.7rem', padding: '2px 8px' }}
-                  onClick={() => handleCopy(
-                    `curl -X POST "http://localhost:8000/api/projects/${projectId}/predict" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify({ features: singleInputs }, null, 2)}'`,
-                    'curl'
-                  )}
-                >
-                  {copiedSnippet === 'curl' ? <><Check size={12} /> Copied</> : <><Copy size={12} /> Copy cURL</>}
-                </button>
+              {/* cURL Snippet */}
+              <div style={{ marginBottom: '1.25rem' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.4rem' }}>
+                  <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-secondary)' }}>cURL Command</span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ fontSize: '0.7rem', padding: '2px 8px' }}
+                    onClick={() => handleCopy(curlSnippet, 'curl')}
+                  >
+                    {copiedSnippet === 'curl' ? <><Check size={12} /> Copied</> : <><Copy size={12} /> Copy cURL</>}
+                  </button>
+                </div>
+                <pre style={{
+                  background: 'var(--surface-3)', padding: '0.75rem', borderRadius: 6,
+                  fontSize: '0.75rem', overflowX: 'auto', color: '#a6adc8', margin: 0,
+                }}>
+                  {curlSnippet}
+                </pre>
               </div>
-              <pre style={{
-                background: 'var(--surface-3)', padding: '0.75rem', borderRadius: 6,
-                fontSize: '0.75rem', overflowX: 'auto', color: '#a6adc8', margin: 0,
-              }}>
-                {`curl -X POST "http://localhost:8000/api/projects/${projectId}/predict" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify({ features: singleInputs }, null, 2)}'`}
-              </pre>
-            </div>
 
-            {/* Python Snippet */}
-            <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.4rem' }}>
-                <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Python (requests)</span>
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  style={{ fontSize: '0.7rem', padding: '2px 8px' }}
-                  onClick={() => handleCopy(
-                    `import requests\n\nurl = "http://localhost:8000/api/projects/${projectId}/predict"\npayload = {\n    "features": ${JSON.stringify(singleInputs, null, 4)}\n}\n\nresponse = requests.post(url, json=payload)\nprint(response.json())`,
-                    'python'
-                  )}
-                >
-                  {copiedSnippet === 'python' ? <><Check size={12} /> Copied</> : <><Copy size={12} /> Copy Python</>}
-                </button>
+              {/* Python Snippet */}
+              <div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.4rem' }}>
+                  <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Python (requests)</span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    style={{ fontSize: '0.7rem', padding: '2px 8px' }}
+                    onClick={() => handleCopy(pythonSnippet, 'python')}
+                  >
+                    {copiedSnippet === 'python' ? <><Check size={12} /> Copied</> : <><Copy size={12} /> Copy Python</>}
+                  </button>
+                </div>
+                <pre style={{
+                  background: 'var(--surface-3)', padding: '0.75rem', borderRadius: 6,
+                  fontSize: '0.75rem', overflowX: 'auto', color: '#a6adc8', margin: 0,
+                }}>
+                  {pythonSnippet}
+                </pre>
               </div>
-              <pre style={{
-                background: 'var(--surface-3)', padding: '0.75rem', borderRadius: 6,
-                fontSize: '0.75rem', overflowX: 'auto', color: '#a6adc8', margin: 0,
-              }}>
-                {`import requests\n\nurl = "http://localhost:8000/api/projects/${projectId}/predict"\npayload = {\n    "features": ${JSON.stringify(singleInputs, null, 4)}\n}\n\nresponse = requests.post(url, json=payload)\nprint(response.json())`}
-              </pre>
             </div>
-          </div>
-        )}
+          );
+        })()}
       </div>
 
       {/* Warnings */}
@@ -944,45 +1176,54 @@ export function ResultPage() {
           <Download size={14} /> Export &amp; Tracking
         </div>
 
+        {downloadError && (
+          <div className="alert alert-error" style={{ marginBottom: '1rem', fontSize: '0.8rem' }}>
+            <AlertCircle size={14} />
+            {downloadError}
+          </div>
+        )}
+
         {/* Generated Code & Report */}
         <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap', marginBottom: '1rem' }}>
-          <a
+          <button
+            type="button"
             className="btn btn-primary"
-            href={getPythonCodeDownloadUrl(experiment.id)}
-            download
+            disabled={downloading === 'code'}
+            onClick={handleDownloadPythonCode}
             style={{
               display: 'flex', flexDirection: 'column', alignItems: 'flex-start',
               gap: '0.2rem', padding: '0.75rem 1.25rem', minWidth: 180,
-              textDecoration: 'none',
             }}
           >
             <span style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 600 }}>
-              <Code size={14} /> Python Script (.py)
+              {downloading === 'code' ? <RefreshCw size={14} className="animate-spin" /> : <Code size={14} />}
+              Python Script (.py)
             </span>
             <span style={{ fontSize: '0.68rem', opacity: 0.8, fontWeight: 400 }}>
               Reproducible sklearn code
             </span>
-          </a>
+          </button>
 
           {projectId && (
-            <a
+            <button
+              type="button"
               className="btn btn-primary"
-              href={getReportDownloadUrl(projectId)}
-              download
+              disabled={downloading === 'report'}
+              onClick={handleDownloadReport}
               style={{
                 display: 'flex', flexDirection: 'column', alignItems: 'flex-start',
                 gap: '0.2rem', padding: '0.75rem 1.25rem', minWidth: 180,
-                textDecoration: 'none',
                 background: 'linear-gradient(135deg, #10b981, #059669)',
               }}
             >
               <span style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 600 }}>
-                <FileText size={14} /> Project Report (.html)
+                {downloading === 'report' ? <RefreshCw size={14} className="animate-spin" /> : <FileText size={14} />}
+                Project Report (.html)
               </span>
               <span style={{ fontSize: '0.68rem', opacity: 0.8, fontWeight: 400 }}>
                 Full summary &amp; CM report
               </span>
-            </a>
+            </button>
           )}
         </div>
 

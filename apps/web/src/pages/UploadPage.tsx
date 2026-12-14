@@ -19,12 +19,100 @@ function formatETA(seconds: number): string {
   return remainingSecs > 0 ? `~${mins} m ${remainingSecs} d` : `~${mins} menit`;
 }
 
+function detectCsvDelimiter(text: string): string {
+  const clean = text.replace(/^\uFEFF/, '');
+  const candidates = [',', ';', '\t'];
+  const counts: Record<string, number> = { ',': 0, ';': 0, '\t': 0 };
+  let inQuotes = false;
+
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (ch === '"') {
+      if (inQuotes && clean[i + 1] === '"') {
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (!inQuotes && (ch === '\n' || ch === '\r')) {
+      break;
+    } else if (!inQuotes && ch in counts) {
+      counts[ch]++;
+    }
+  }
+
+  let best = ',';
+  let bestCount = 0;
+  for (const delim of candidates) {
+    if (counts[delim] > bestCount) {
+      bestCount = counts[delim];
+      best = delim;
+    }
+  }
+  return best;
+}
+
+function parseCsvRows(text: string, delimiter: string, maxRows = 101): string[][] {
+  const clean = text.replace(/^\uFEFF/, '');
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (clean[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else {
+      if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === delimiter) {
+        row.push(field.trim());
+        field = '';
+      } else if (ch === '\r' || ch === '\n') {
+        if (ch === '\r' && clean[i + 1] === '\n') {
+          i++;
+        }
+        row.push(field.trim());
+        if (row.some(cell => cell.length > 0)) {
+          rows.push(row);
+        }
+        row = [];
+        field = '';
+        if (rows.length >= maxRows) {
+          break;
+        }
+      } else {
+        field += ch;
+      }
+    }
+  }
+
+  if (rows.length < maxRows && (field.length > 0 || row.length > 0)) {
+    row.push(field.trim());
+    if (row.some(cell => cell.length > 0)) {
+      rows.push(row);
+    }
+  }
+
+  return rows;
+}
+
 export function UploadPage() {
   const { projectId } = useParams<{ projectId: string }>();
   const navigate = useNavigate();
   const [project, setProject] = useState<Project | null>(null);
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<string[][]>([]);
+  const [sampleRows, setSampleRows] = useState<string[][]>([]);
   const [headers, setHeaders] = useState<string[]>([]);
   const [targetColumn, setTargetColumn] = useState('');
   const [dragging, setDragging] = useState(false);
@@ -41,17 +129,20 @@ export function UploadPage() {
   const [existing, setExisting] = useState<Dataset[]>([]);
   const fileRef = useRef<HTMLInputElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
-  // Check if preview values for the selected target look like continuous numbers
+  // Check if sample values for the selected target look like continuous numbers
   const targetColIdx = headers.indexOf(targetColumn);
-  const targetPreviewValues = preview.map(row => row[targetColIdx]).filter(Boolean);
-  const looksLikeContinuous = targetPreviewValues.length > 0 && targetPreviewValues.every(v => {
+  const targetSampleValues = targetColIdx >= 0
+    ? sampleRows.map(row => row[targetColIdx]).filter(v => v !== undefined && v !== '')
+    : [];
+  const allTargetNumeric = targetSampleValues.length > 0 && targetSampleValues.every(v => {
     const n = Number(v);
-    return !isNaN(n);
+    return !isNaN(n) && isFinite(n);
   });
-  const uniqueTargetValues = new Set(targetPreviewValues);
-  const highCardinalityNumeric = targetPreviewValues.length > 0
-    && uniqueTargetValues.size > 10
-    && [...uniqueTargetValues].every(v => !isNaN(Number(v)));
+  const numericTargetValues = allTargetNumeric ? targetSampleValues.map(Number) : [];
+  const uniqueNumericTargets = new Set(numericTargetValues);
+  const allTargetIntegers = numericTargetValues.every(n => Number.isInteger(n));
+  const looksLikeContinuous = allTargetNumeric && (!allTargetIntegers || uniqueNumericTargets.size > 20);
+  const highCardinalityNumeric = allTargetNumeric && uniqueNumericTargets.size > 20;
 
   useEffect(() => {
     if (!projectId) return;
@@ -64,18 +155,25 @@ export function UploadPage() {
     });
   }, [projectId]);
 
-  const parseCSVPreview = (text: string) => {
-    const lines = text.split('\n').slice(0, 6).filter(Boolean);
-    const rows = lines.map(l => l.split(',').map(v => v.trim().replace(/^"|"$/g, '')));
-    if (rows.length > 0) {
-      setHeaders(rows[0]);
-      setPreview(rows.slice(1));
-      setTargetColumn(rows[0][rows[0].length - 1]);
+  const parseCSVPreview = (text: string, isTruncated: boolean) => {
+    const delimiter = detectCsvDelimiter(text);
+    const parsedRows = parseCsvRows(text, delimiter, 101);
+    if (parsedRows.length > 0) {
+      const headerRow = parsedRows[0];
+      let dataRows = parsedRows.slice(1);
+      // Drop potentially truncated final row when reading a sliced chunk of a larger file
+      if (isTruncated && dataRows.length > 1) {
+        dataRows = dataRows.slice(0, -1);
+      }
+      setHeaders(headerRow);
+      setSampleRows(dataRows);
+      setPreview(dataRows.slice(0, 5));
+      setTargetColumn(headerRow[headerRow.length - 1] ?? '');
     }
   };
 
   const handleFile = (f: File) => {
-    if (!f.name.endsWith('.csv')) {
+    if (!f.name.toLowerCase().endsWith('.csv')) {
       setError('Hanya berkas format CSV yang didukung.');
       return;
     }
@@ -84,6 +182,8 @@ export function UploadPage() {
     setIsReadingLocal(true);
     setLocalReadPercent(0);
 
+    const previewChunkSize = 65536;
+    const isTruncated = f.size > previewChunkSize;
     const reader = new FileReader();
     reader.onprogress = (e) => {
       if (e.lengthComputable) {
@@ -91,7 +191,7 @@ export function UploadPage() {
       }
     };
     reader.onload = e => {
-      parseCSVPreview(e.target?.result as string);
+      parseCSVPreview((e.target?.result as string) ?? '', isTruncated);
       setIsReadingLocal(false);
       setLocalReadPercent(100);
     };
@@ -99,7 +199,7 @@ export function UploadPage() {
       setError('Gagal membaca berkas CSV.');
       setIsReadingLocal(false);
     };
-    reader.readAsText(f);
+    reader.readAsText(f.slice(0, previewChunkSize));
   };
 
   const onDrop = useCallback((e: React.DragEvent) => {

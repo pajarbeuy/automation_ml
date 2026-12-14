@@ -254,7 +254,7 @@ export interface TuningResultData {
 // ─── Model Serving & Prediction Types ─────────────────────────
 export interface FeatureSchema {
   name: string;
-  dtype: 'numeric' | 'categorical';
+  dtype: 'numeric' | 'categorical' | 'text';
   example_value: any;
   min?: number | null;
   max?: number | null;
@@ -277,6 +277,14 @@ export interface WordAttributionItem {
   sentiment: 'positive' | 'negative' | string;
 }
 
+export interface WordAttributionResponse {
+  project_id: string;
+  experiment_id: string;
+  model_name: string;
+  positive: WordAttributionItem[];
+  negative: WordAttributionItem[];
+}
+
 export interface PredictionResult {
   prediction: string | number;
   confidence?: number;
@@ -286,6 +294,7 @@ export interface PredictionResult {
   interval_lower?: number;
   interval_upper?: number;
   contributing_words?: WordAttributionItem[];
+  word_highlights?: WordAttributionItem[];
 }
 export interface PredictResponse {
   result?: PredictionResult;
@@ -305,7 +314,7 @@ export interface DriftDistributionPoint {
 
 export interface FeatureDriftDetail {
   feature_name: string;
-  dtype: 'numeric' | 'categorical';
+  dtype: 'numeric' | 'categorical' | 'text';
   test_name: string;
   statistic: number;
   p_value: number | null;
@@ -340,6 +349,52 @@ export interface SimulateTrafficResponse {
   message: string;
 }
 
+// ─── Phase 9.7: Text & Vocabulary Drift Monitoring Types ──────
+export interface OovTokenItem {
+  token: string;
+  count: number;
+}
+
+export interface TokenLengthDrift {
+  ks_statistic: number;
+  p_value: number;
+  baseline_mean_tokens: number;
+  current_mean_tokens: number;
+  drifted: boolean;
+}
+
+export interface SentimentDistributionPsi {
+  psi_score: number;
+  baseline_proportions: Record<string, number>;
+  current_proportions: Record<string, number>;
+  drifted: boolean;
+}
+
+export interface TextDriftReportResponse {
+  project_id: string;
+  status: 'INSUFFICIENT_DATA' | 'HEALTHY' | 'WARNING' | 'DRIFT_DETECTED';
+  total_predictions_logged: number;
+  min_required: number;
+  text_column: string;
+  vocab_source: 'pipeline_vectorizer' | 'baseline_csv';
+  baseline_vocab_size: number;
+  oov_rate: number;
+  oov_threshold: number;
+  top_oov_tokens: OovTokenItem[];
+  token_length_drift: TokenLengthDrift;
+  sentiment_distribution_psi: SentimentDistributionPsi;
+  last_prediction_at?: string | null;
+}
+
+export type TextDriftSimulationType = 'normal' | 'oov_shift' | 'length_shift' | 'sentiment_shift';
+
+export interface TextDriftSimulateResponse {
+  status: string;
+  simulated_samples: number;
+  drift_type: TextDriftSimulationType;
+  message: string;
+}
+
 // ─── Treatment Candidates & Validation Types ───────────────────
 export interface TreatmentCandidate {
   candidate_id: string;
@@ -347,9 +402,11 @@ export interface TreatmentCandidate {
   strategy_type: string;
   description: string;
   decisions: Array<{
+    column_name?: string | null;
     column?: string | null;
-    action: string;
-    category?: string;
+    selected_action?: string;
+    action?: string;
+    category: string;
     parameters?: Record<string, any>;
     status?: string;
   }>;

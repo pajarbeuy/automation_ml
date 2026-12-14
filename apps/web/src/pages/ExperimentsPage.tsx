@@ -5,7 +5,7 @@ import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer,
 } from 'recharts';
 import { FlaskConical, Play, CheckCircle2, XCircle, Clock, Trophy, Sliders, Zap, Sparkles, Search, X } from 'lucide-react';
-import { listExperiments, runExperiments, getAvailableModels, selectCandidate, getExperimentSummary, tuneHyperparameters, getProject } from '../api/client';
+import { listExperiments, runExperiments, getAvailableModels, selectCandidate, getExperimentSummary, tuneHyperparameters, getProject, getErrorMessage } from '../api/client';
 import type { Experiment, TuningResultData } from '../types';
 
 const MODEL_DISPLAY: Record<string, string> = {
@@ -38,6 +38,11 @@ const STATUS_ICON = {
   running: <span className="spinner" />,
   pending: <Clock size={14} color="var(--text-muted)" />,
 };
+
+const LOWER_IS_BETTER_METRICS = new Set([
+  'mae', 'mse', 'rmse',
+  'mae_mean', 'mse_mean', 'rmse_mean',
+]);
 
 function getMetric(exp: Experiment, name: string): number | null {
   const m = exp.metrics.find(m => m.name === name && m.split === 'cv');
@@ -74,6 +79,7 @@ export function ExperimentsPage() {
   const [loading, setLoading] = useState(true);
   const [selectingCandidate, setSelectingCandidate] = useState<string | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
+  const [pageError, setPageError] = useState<string | null>(null);
   const [aiSummary, setAiSummary] = useState<Record<string, any> | null>(null);
   const [experimentName, setExperimentName] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
@@ -87,39 +93,53 @@ export function ExperimentsPage() {
 
   useEffect(() => {
     if (!projectId) return;
-    setLoading(true);
-    getProject(projectId).then(proj => {
-      if (proj.task_type) {
-        setTaskType(proj.task_type);
-        setPrimaryMetric(proj.task_type === 'regression' ? 'r2_mean' : 'f1_mean');
+    let active = true;
+    (async () => {
+      try {
+        const proj = await getProject(projectId);
+        if (!active) return;
+        if (proj.task_type) {
+          setTaskType(proj.task_type);
+          setPrimaryMetric(proj.task_type === 'regression' ? 'r2_mean' : 'f1_mean');
+        }
+        const [exps, models, summary] = await Promise.all([
+          listExperiments(projectId),
+          getAvailableModels(proj.task_type || 'classification'),
+          getExperimentSummary(projectId).catch(() => null),
+        ]);
+        if (!active) return;
+        setExperiments(exps);
+        setAvailableModels(models);
+        setSelectedModels(models.slice(0, 3));
+        if (summary) setAiSummary(summary as Record<string, any>);
+        setPageError(null);
+      } catch (err: unknown) {
+        if (!active) return;
+        setPageError(getErrorMessage(err));
+      } finally {
+        if (active) setLoading(false);
       }
-      return Promise.all([
-        listExperiments(projectId),
-        getAvailableModels(proj.task_type || 'classification'),
-        getExperimentSummary(projectId).catch(() => null),
-      ]);
-    }).then(([exps, models, summary]) => {
-      setExperiments(exps);
-      setAvailableModels(models);
-      setSelectedModels(models.slice(0, 3));
-      if (summary) setAiSummary(summary as Record<string, any>);
-    }).finally(() => setLoading(false));
+    })();
+    return () => { active = false; };
   }, [projectId]);
+
+  const hasRunning = experiments.some(e => e.status === 'pending' || e.status === 'running');
 
   // Polling otomatis untuk eksperimen yang sedang berjalan & update AI summary saat selesai
   useEffect(() => {
-    const hasRunning = experiments.some(e => e.status === 'pending' || e.status === 'running');
     if (!hasRunning || !projectId) return;
+    let active = true;
 
     const interval = setInterval(async () => {
       try {
         const updated = await listExperiments(projectId);
+        if (!active) return;
         setExperiments(updated);
         const stillRunning = updated.some(e => e.status === 'pending' || e.status === 'running');
         if (!stillRunning) {
           clearInterval(interval);
           getExperimentSummary(projectId).then(s => {
-            if (s) setAiSummary(s as Record<string, any>);
+            if (active && s) setAiSummary(s as Record<string, any>);
           }).catch(() => null);
         }
       } catch {
@@ -127,8 +147,11 @@ export function ExperimentsPage() {
       }
     }, 2000);
 
-    return () => clearInterval(interval);
-  }, [experiments, projectId]);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, [hasRunning, projectId]);
 
   const handleRunTuning = async () => {
     if (!projectId) return;
@@ -140,6 +163,7 @@ export function ExperimentsPage() {
         random_seed: seed,
         cv_folds: cvFolds,
         primary_metric: primaryMetric.replace('_mean', ''),
+        enable_feature_engineering: enableFe,
       });
       setTuningResult(res as TuningResultData);
     } catch {
@@ -180,9 +204,12 @@ export function ExperimentsPage() {
   const handleSelectCandidate = async (experimentId: string) => {
     if (!projectId) return;
     setSelectingCandidate(experimentId);
+    setPageError(null);
     try {
       await selectCandidate(experimentId);
       navigate(`/projects/${projectId}/result`);
+    } catch (err: unknown) {
+      setPageError(getErrorMessage(err));
     } finally {
       setSelectingCandidate(null);
     }
@@ -230,10 +257,15 @@ export function ExperimentsPage() {
   // Build comparison chart data with model + experiment name disambiguation
   const metricForChart = primaryMetric;
   const isRegression = taskType === 'regression';
+  const isSentiment = taskType === 'sentiment_analysis' || taskType === 'nlp';
+  const taskLabel = isRegression ? 'Regression' : isSentiment ? 'Sentiment Analysis' : 'Classification';
+  const lowerIsBetter = LOWER_IS_BETTER_METRICS.has(metricForChart.toLowerCase());
 
   const chartData = experiments
     .filter(e => e.status === 'completed')
     .map(e => {
+      const metricVal = getMetric(e, metricForChart);
+      if (metricVal === null) return null;
       const expName = e.experiment_name || (e.config_json?.experiment_name as string);
       const baseName = MODEL_DISPLAY[e.model_name] ?? e.model_name;
       const label = expName ? `${baseName} (${expName})` : baseName;
@@ -241,11 +273,12 @@ export function ExperimentsPage() {
         id: e.id,
         model: label,
         model_name: e.model_name,
-        mean: getMetric(e, metricForChart) ?? 0,
+        mean: metricVal,
         std: getMetric(e, metricForChart.replace('_mean', '_std')) ?? 0,
       };
     })
-    .sort((a, b) => isRegression ? b.mean - a.mean : b.mean - a.mean);
+    .filter((item): item is NonNullable<typeof item> => item !== null)
+    .sort((a, b) => (lowerIsBetter ? a.mean - b.mean : b.mean - a.mean));
 
   const best = chartData[0];
 
@@ -275,8 +308,8 @@ export function ExperimentsPage() {
     <div className="animate-fade-in">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Experiment Workspace ({isRegression ? 'Regression' : 'Classification'})</h1>
-          <p className="page-subtitle">Train, tune hyperparameters, and compare baseline {isRegression ? 'regressors' : 'classifiers'}</p>
+          <h1 className="page-title">Experiment Workspace ({taskLabel})</h1>
+          <p className="page-subtitle">Train, tune hyperparameters, and compare baseline {isRegression ? 'regressors' : isSentiment ? 'sentiment models' : 'classifiers'}</p>
         </div>
         <div>
           <button
@@ -288,6 +321,13 @@ export function ExperimentsPage() {
           </button>
         </div>
       </div>
+
+      {pageError && (
+        <div className="alert alert-error" style={{ marginBottom: '1.25rem' }}>
+          <XCircle size={15} />
+          <span>{pageError}</span>
+        </div>
+      )}
 
       <div className="grid-2" style={{ gap: '1.5rem', alignItems: 'start', marginBottom: '1.5rem' }}>
         {/* Run config */}
@@ -723,11 +763,11 @@ export function ExperimentsPage() {
               />
               <YAxis
                 stroke="var(--text-muted)"
-                tickFormatter={v => isRegression && !primaryMetric.includes('r2') ? Number(v).toFixed(2) : `${(v * 100).toFixed(0)}%`}
-                domain={isRegression && !primaryMetric.includes('r2') ? ['auto', 'auto'] : [0, 1]}
+                tickFormatter={v => isRegression ? Number(v).toFixed(2) : `${(v * 100).toFixed(0)}%`}
+                domain={isRegression ? ['auto', 'auto'] : [0, 1]}
               />
               <Tooltip
-                formatter={(v: any) => isRegression && !primaryMetric.includes('r2') ? Number(v).toFixed(4) : `${(Number(v) * 100).toFixed(2)}%`}
+                formatter={(v: any) => isRegression ? Number(v).toFixed(4) : `${(Number(v) * 100).toFixed(2)}%`}
                 contentStyle={{ background: 'var(--bg-elevated)', border: '1px solid var(--border)', borderRadius: 8 }}
               />
               <Bar dataKey="mean" fill="var(--accent)" radius={[4, 4, 0, 0]} />

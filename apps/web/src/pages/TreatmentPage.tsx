@@ -15,6 +15,7 @@ import {
   getTreatmentCandidates,
   evaluateTreatmentCandidates,
   applyTreatmentCandidate,
+  getErrorMessage,
 } from '../api/client';
 import type {
   Recommendation,
@@ -33,6 +34,11 @@ const CATEGORY_LABELS: Record<string, string> = {
   class_imbalance: 'Class Imbalance',
   target_transformation: 'Target Skewness',
   target_outliers: 'Target Outliers',
+  // Phase 9.3: NLP Categories
+  text_cleaning: 'Text Cleaning',
+  text_vectorization: 'Text Vectorization',
+  text_ngrams: 'N-Gram Range',
+  text_stopwords: 'Stopwords Policy',
 };
 
 const CATEGORY_COLORS: Record<string, string> = {
@@ -44,7 +50,55 @@ const CATEGORY_COLORS: Record<string, string> = {
   class_imbalance: 'badge-warning',
   target_transformation: 'badge-primary',
   target_outliers: 'badge-danger',
+  // Phase 9.3: NLP Categories
+  text_cleaning: 'badge-info',
+  text_vectorization: 'badge-primary',
+  text_ngrams: 'badge-success',
+  text_stopwords: 'badge-warning',
 };
+
+const ACTION_LABELS: Record<string, string> = {
+  // Phase 9.3: NLP Actions
+  full_text_clean: 'Full Text Clean (URLs, HTML, Punctuation)',
+  basic_lowercase: 'Basic Lowercase',
+  leave_unchanged: 'Leave Unchanged',
+  sublinear_tfidf: 'Sublinear TF-IDF',
+  standard_tfidf: 'Standard TF-IDF',
+  count_vectorizer: 'Count Vectorizer (BoW)',
+  char_ngram_tfidf: 'Char N-Gram TF-IDF',
+  unigram_bigram: 'Unigram + Bigram (1, 2)',
+  unigram_only: 'Unigram Only (1, 1)',
+  char_3_5: 'Char N-Gram (3–5)',
+  negation_preserving_stopwords: 'Negation-Preserving Stopwords',
+  keep_all_stopwords: 'Keep All Stopwords',
+};
+
+const MODEL_LABELS: Record<string, string> = {
+  logistic_regression: 'Logistic Regression',
+  complement_nb: 'Complement Naive Bayes',
+  ridge: 'Ridge Regression',
+};
+
+const METRIC_LABELS: Record<string, string> = {
+  f1_macro: 'F1 Macro',
+  f1_weighted: 'F1 Weighted',
+  r2: 'R² Score',
+  accuracy: 'Accuracy',
+};
+
+function formatActionLabel(action: string): string {
+  return ACTION_LABELS[action] ?? action.replace(/_/g, ' ');
+}
+
+function formatModelLabel(model?: string): string {
+  if (!model) return 'Reference Estimator';
+  return MODEL_LABELS[model] ?? model.replace(/_/g, ' ');
+}
+
+function formatMetricLabel(metric?: string): string {
+  if (!metric) return 'Score';
+  return METRIC_LABELS[metric] ?? metric.replace(/_/g, ' ').toUpperCase();
+}
 
 function ActionButton({
   action, selected, onClick,
@@ -55,7 +109,7 @@ function ActionButton({
       onClick={onClick}
       style={{ fontSize: '0.78rem' }}
     >
-      {action.replace(/_/g, ' ')}
+      {formatActionLabel(action)}
     </button>
   );
 }
@@ -114,6 +168,7 @@ export function TreatmentPage() {
   const [decisions, setDecisions] = useState<Record<string, WorkflowDecision>>({});
   const [overrides, setOverrides] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
+  const [pageError, setPageError] = useState<string | null>(null);
   const [saving, setSaving] = useState<Record<string, boolean>>({});
   const [filterCat, setFilterCat] = useState<string>('all');
   const [aiExplanation, setAiExplanation] = useState<Record<string, any> | null>(null);
@@ -191,7 +246,7 @@ export function TreatmentPage() {
       // Jangan set activeCandidateId di sini agar tidak memicu kebingungan 'Active' semu.
       setCandidateMessage({
         type: 'success',
-        text: `Empirical 3-Fold CV selesai! Evaluasi menggunakan ${report.benchmark_model} (${report.task_type}). Pilih salah satu strategi di bawah lalu klik 'Terapkan Strategi Ini' untuk mengaktifkannya ke pipeline.`,
+        text: `Empirical 3-Fold CV selesai! Evaluasi menggunakan ${formatModelLabel(report.benchmark_model)} (${formatMetricLabel(report.primary_metric)}). Pilih salah satu strategi di bawah lalu klik 'Terapkan Strategi Ini' untuk mengaktifkannya ke pipeline.`,
       });
     } catch (err: any) {
       const msg = err.response?.data?.detail || 'Gagal mengevaluasi kandidat strategi.';
@@ -229,9 +284,11 @@ export function TreatmentPage() {
 
   useEffect(() => {
     if (!projectId) return;
+    let active = true;
     (async () => {
       try {
         const datasets = await listDatasets(projectId);
+        if (!active) return;
         if (!datasets.length) { setLoading(false); return; }
         const latest = datasets[datasets.length - 1];
         const [r, d, cand] = await Promise.all([
@@ -239,8 +296,10 @@ export function TreatmentPage() {
           listDecisions(projectId),
           getTreatmentCandidates(projectId).catch(() => []),
         ]);
+        if (!active) return;
         setRecs(r);
         setCandidates(cand);
+        setPageError(null);
         const decMap: Record<string, WorkflowDecision> = {};
         d.forEach(dec => {
           const key = `${dec.category}__${dec.column_name ?? 'dataset'}`;
@@ -248,21 +307,33 @@ export function TreatmentPage() {
         });
         setDecisions(decMap);
 
-        // Deteksi strategi yang sedang aktif dari histori database
+        // Deteksi strategi yang sedang aktif dari histori database (dukung ID tabular maupun NLP)
         const acceptedDecs = d.filter(dec => dec.status === 'accepted' || dec.status === 'overridden');
         if (acceptedDecs.length > 0) {
-          if (acceptedDecs.some(dec => dec.rationale?.includes("Strategi Rekomendasi"))) {
-            setActiveCandidateId("recommended");
-          } else if (acceptedDecs.some(dec => dec.rationale?.includes("Strategi Baseline"))) {
-            setActiveCandidateId("baseline");
-          } else if (acceptedDecs.some(dec => dec.rationale?.includes("Strategi Alternatif"))) {
-            setActiveCandidateId("alternative");
+          const matchedByName = cand.find(c =>
+            acceptedDecs.some(dec => dec.rationale?.includes(c.name))
+          );
+          if (matchedByName) {
+            setActiveCandidateId(matchedByName.candidate_id);
+          } else if (acceptedDecs.some(dec => dec.rationale?.includes('Strategi Rekomendasi'))) {
+            const recCand = cand.find(c => c.strategy_type === 'recommended');
+            setActiveCandidateId(recCand?.candidate_id ?? 'recommended');
+          } else if (acceptedDecs.some(dec => dec.rationale?.includes('Strategi Baseline'))) {
+            const baseCand = cand.find(c => c.strategy_type === 'baseline');
+            setActiveCandidateId(baseCand?.candidate_id ?? 'baseline');
+          } else if (acceptedDecs.some(dec => dec.rationale?.includes('Strategi Alternatif'))) {
+            const altCand = cand.find(c => c.strategy_type === 'alternative');
+            setActiveCandidateId(altCand?.candidate_id ?? 'alternative');
           }
         }
+      } catch (err: unknown) {
+        if (!active) return;
+        setPageError(getErrorMessage(err));
       } finally {
-        setLoading(false);
+        if (active) setLoading(false);
       }
     })();
+    return () => { active = false; };
   }, [projectId]);
 
   const decisionKey = (rec: Recommendation) =>
@@ -285,6 +356,7 @@ export function TreatmentPage() {
     if (!projectId) return;
     const key = decisionKey(rec);
     setSaving(s => ({ ...s, [key]: true }));
+    setPageError(null);
     try {
       const dec = await submitDecision(projectId, {
         recommendation_id: rec.id,
@@ -295,13 +367,18 @@ export function TreatmentPage() {
       });
       setDecisions(d => ({ ...d, [key]: dec }));
       setOverrides(o => { const n = { ...o }; delete n[key]; return n; });
+    } catch (err: unknown) {
+      setPageError(getErrorMessage(err));
     } finally {
       setSaving(s => ({ ...s, [key]: false }));
     }
   };
 
+  const recommendedCandidateId =
+    candidates.find(c => c.strategy_type === 'recommended')?.candidate_id ?? 'recommended';
+
   const acceptAll = async () => {
-    await handleApplyCandidate('recommended');
+    await handleApplyCandidate(recommendedCandidateId);
   };
 
   const categories = ['all', ...Array.from(new Set(recs.map(r => r.category)))];
@@ -324,7 +401,7 @@ export function TreatmentPage() {
         `Apakah Anda ingin menerapkan 'Strategi Rekomendasi' secara otomatis sekarang sebelum membangun pipeline?`
       );
       if (proceed) {
-        await handleApplyCandidate('recommended');
+        await handleApplyCandidate(recommendedCandidateId);
       }
     }
     navigate(`/projects/${projectId}/pipeline`);
@@ -359,6 +436,14 @@ export function TreatmentPage() {
         </div>
       </div>
 
+      {/* Page-level error banner */}
+      {pageError && (
+        <div className="alert alert-danger" style={{ marginBottom: '1.25rem' }}>
+          <AlertCircle size={16} />
+          <span>{pageError}</span>
+        </div>
+      )}
+
       {/* Stats */}
       <div className="grid-4" style={{ marginBottom: '1.5rem' }}>
         {[
@@ -388,7 +473,7 @@ export function TreatmentPage() {
               </span>
             </div>
             <p style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', maxWidth: '720px' }}>
-              Bandingkan pipeline preprocessing secara holistik melalui 3-Fold Cross-Validation menggunakan reference estimator (Logistic Regression / Ridge) sebelum melangkah ke training model skala penuh.
+              Bandingkan pipeline preprocessing secara holistik melalui 3-Fold Cross-Validation menggunakan reference estimator (Logistic Regression / Complement NB / Ridge) sebelum melangkah ke training model skala penuh.
             </p>
           </div>
 
@@ -483,13 +568,13 @@ export function TreatmentPage() {
               {/* Explicit Protocol Scope Badges (Requirement 10) */}
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
                 <span className="badge badge-muted" style={{ fontSize: '0.74rem' }}>
-                  Evaluator: <strong>{validationReport.evaluation_metadata?.estimator || validationReport.benchmark_model}</strong>
+                  Evaluator: <strong>{formatModelLabel(validationReport.evaluation_metadata?.estimator || validationReport.benchmark_model)}</strong>
                 </span>
                 <span className="badge badge-muted" style={{ fontSize: '0.74rem' }}>
                   CV: <strong>{validationReport.evaluation_metadata?.cv_strategy ? `${validationReport.evaluation_metadata.cv_strategy} ${validationReport.evaluation_metadata.n_splits}-Fold` : 'Stratified 3-Fold'}</strong>
                 </span>
                 <span className="badge badge-muted" style={{ fontSize: '0.74rem' }}>
-                  Metric: <strong>{validationReport.primary_metric}</strong>
+                  Metric: <strong>{formatMetricLabel(validationReport.primary_metric)}</strong>
                 </span>
                 {validationReport.evaluation_metadata?.ci_method && (
                   <span className="badge badge-muted" style={{ fontSize: '0.74rem' }}>
@@ -499,6 +584,17 @@ export function TreatmentPage() {
                 {validationReport.evaluation_metadata?.n_valid_folds !== undefined && (
                   <span className="badge badge-muted" style={{ fontSize: '0.74rem' }}>
                     Folds: <strong>{validationReport.evaluation_metadata.n_valid_folds} valid</strong>
+                  </span>
+                )}
+                {validationReport.lift !== null && validationReport.lift !== undefined && (
+                  <span
+                    className={`badge ${validationReport.lift > 0 ? 'badge-success' : validationReport.lift < 0 ? 'badge-danger' : 'badge-muted'}`}
+                    style={{ fontSize: '0.75rem', padding: '0.25rem 0.5rem', fontWeight: 600 }}
+                  >
+                    Lift: {validationReport.lift >= 0 ? '+' : ''}{validationReport.lift.toFixed(4)}
+                    {validationReport.lift_percentage !== null && validationReport.lift_percentage !== undefined
+                      ? ` (${validationReport.lift_percentage >= 0 ? '+' : ''}${validationReport.lift_percentage.toFixed(1)}%)`
+                      : ''}
                   </span>
                 )}
                 {validationReport.ci_lower !== null && validationReport.ci_lower !== undefined && validationReport.ci_upper !== null && validationReport.ci_upper !== undefined && (
@@ -602,12 +698,12 @@ export function TreatmentPage() {
                     disabled={applyingCandidateId !== null}
                     style={{ fontSize: '0.78rem' }}
                   >
-                    <Zap size={13} /> Terapkan Pemenang ({validationReport.best_candidate_id === 'recommended' ? 'Recommended' : validationReport.best_candidate_id === 'baseline' ? 'Raw Baseline' : 'Alternative'})
+                    <Zap size={13} /> Terapkan Pemenang ({candidates.find(c => c.candidate_id === validationReport.best_candidate_id)?.name ?? validationReport.best_candidate_id})
                   </button>
-                  {validationReport.best_candidate_id !== 'recommended' && (
+                  {validationReport.best_candidate_id !== recommendedCandidateId && (
                     <button
                       className="btn btn-sm btn-secondary"
-                      onClick={() => handleApplyCandidate('recommended')}
+                      onClick={() => handleApplyCandidate(recommendedCandidateId)}
                       disabled={applyingCandidateId !== null}
                       style={{ fontSize: '0.78rem' }}
                     >
@@ -709,7 +805,7 @@ export function TreatmentPage() {
                       >
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: '0.25rem' }}>
                           <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                            {evalItem.primary_metric_name} (3-Fold CV)
+                            {formatMetricLabel(evalItem.primary_metric_name)} (3-Fold CV)
                           </span>
                           <span className={`badge ${evalItem.rank === 1 ? 'badge-success' : 'badge-muted'}`} style={{ fontSize: '0.68rem' }}>
                             Rank #{evalItem.rank}
@@ -878,7 +974,7 @@ export function TreatmentPage() {
                 <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginBottom: '0.5rem', fontWeight: 500 }}>
                   Recommended:&nbsp;
                   <strong style={{ color: 'var(--accent-hover)' }}>
-                    {rec.recommended_action.replace(/_/g, ' ')}
+                    {formatActionLabel(rec.recommended_action)}
                   </strong>
                   &nbsp;— or choose an alternative:
                 </div>

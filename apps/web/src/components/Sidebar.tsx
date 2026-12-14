@@ -5,7 +5,7 @@ import {
   GitBranch, FlaskConical, ChevronLeft, Brain, Trophy, Menu, X, Activity,
   LogOut,
 } from 'lucide-react';
-import { useAuth } from '../context/AuthContext';
+import { useAuth } from '../context/useAuth';
 
 interface NavItem {
   label: string;
