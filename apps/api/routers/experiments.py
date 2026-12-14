@@ -9,10 +9,12 @@ from __future__ import annotations
 # =============================================================================
 
 import json
+import re
 import sys
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
@@ -20,7 +22,8 @@ from sqlalchemy.orm import Session
 
 from config import settings
 from database import get_db
-from db_models import Artifact, Dataset, Experiment, Metric, WorkflowDecision
+from db_models import Artifact, Dataset, Experiment, Metric, Project, User, WorkflowDecision
+from security import get_current_user, require_role, verify_experiment_access, verify_project_access
 
 
 _PKG = str(Path(__file__).parent.parent.parent.parent / "packages" / "ml_engine")
@@ -28,13 +31,20 @@ _PKG = str(Path(__file__).parent.parent.parent.parent / "packages" / "ml_engine"
 if _PKG not in sys.path:
     sys.path.insert(0, _PKG)
 
-from models.registry import list_models, BASELINE_MODELS, BASELINE_REGRESSION_MODELS
+from models.registry import list_models, BASELINE_MODELS, BASELINE_REGRESSION_MODELS, BASELINE_SENTIMENT_MODELS
 from profiling.profiler import FeatureProfile
 from experiments.runner import run_experiment
-from schemas import ExperimentCreate, ExperimentOut, MetricOut, ArtifactOut
-from .utils import features_from_profile_json
+from schemas import ExperimentCreate, ExperimentOut, HyperparameterTuneCreate, MetricOut, ArtifactOut
+from .utils import features_from_profile_json, read_csv_smart
 
 router = APIRouter(tags=["experiments"])
+
+
+def _safe_disposition_filename(raw_name: str, fallback: str) -> str:
+    """Sanitize filename for Content-Disposition headers (strip quotes, newlines, path separators)."""
+    base = Path(str(raw_name or fallback).replace("\\", "/")).name
+    clean = re.sub(r"[^A-Za-z0-9._-]", "_", base).lstrip(".")
+    return clean or fallback
 
 
 # =============================================================================
@@ -61,18 +71,15 @@ def run_experiments(
     payload: ExperimentCreate,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
+    current_user: User = Depends(require_role(["admin", "data_scientist"])),
 ):
     """
     Mengirimkan permintaan eksperimen pelatihan model ML.
     Secara instan mengembalikan record berstatus 'pending', lalu mengeksekusi
     pelatihan secara asinkron di Background Tasks FastAPI.
     """
-    from db_models import Project
-
-    # 1. Validasi Keberadaan Project & Kolom Target Label
-    project = db.query(Project).filter(Project.id == project_id).first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project tidak ditemukan")
+    # 1. Validasi Keberadaan Project, Akses Tenant, & Kolom Target Label
+    project = verify_project_access(project_id, db, current_user)
     if not project.target_column:
         raise HTTPException(status_code=400, detail="Kolom target belum ditentukan")
 
@@ -108,10 +115,10 @@ def run_experiments(
     from sklearn.utils.multiclass import type_of_target
 
     try:
-        df_check = pd.read_csv(dataset.storage_uri)
+        df_check = read_csv_smart(dataset.storage_uri)
         target_series = df_check[project.target_column]
         target_type = type_of_target(target_series.dropna())
-        if task_type == "classification" and target_type == "continuous":
+        if task_type in ("classification", "sentiment_analysis", "nlp") and target_type == "continuous":
             raise HTTPException(
                 status_code=422,
                 detail=(
@@ -135,8 +142,12 @@ def run_experiments(
     # 5. Tentukan Model yang Akan Dijalankan (Sesuai Pilihan User)
     model_names = list(payload.model_names)
     if not model_names:
-        model_names = list(BASELINE_REGRESSION_MODELS if task_type == "regression" else BASELINE_MODELS)
-
+        if task_type == "regression":
+            model_names = list(BASELINE_REGRESSION_MODELS)
+        elif task_type in ("sentiment_analysis", "nlp"):
+            model_names = list(BASELINE_SENTIMENT_MODELS)
+        else:
+            model_names = list(BASELINE_MODELS)
     created_experiments: list[Experiment] = []
 
     # 6. Buat Record 'pending' & Tambahkan ke Background Tasks
@@ -149,6 +160,7 @@ def run_experiments(
             dataset_id=dataset.id,
             config_json={
                 "model_name": model_name,
+                "experiment_name": payload.experiment_name,
                 "cv_folds": payload.cv_folds,
                 "random_seed": payload.random_seed,
                 "enable_feature_engineering": payload.enable_feature_engineering,
@@ -158,7 +170,7 @@ def run_experiments(
             model_name=model_name,
             random_seed=payload.random_seed,
             status="pending",
-            started_at=datetime.utcnow(),
+            started_at=datetime.now(timezone.utc),
         )
         db.add(exp)
         db.commit()
@@ -239,13 +251,19 @@ def _run_and_persist(
             model_params=model_params,
         )
 
-        # Update status & simpan metrik ke database
+        # Update status & simpan metrik ke database (pertahankan metadata kustom seperti experiment_name)
+        prev_cfg = exp.config_json or {}
+        merged_cfg = dict(record.config_json or {})
+        for keep_key in ("experiment_name", "is_tuned", "model_params"):
+            if prev_cfg.get(keep_key) is not None and merged_cfg.get(keep_key) is None:
+                merged_cfg[keep_key] = prev_cfg[keep_key]
+
         exp.status = record.status
         exp.error_message = record.error_message
         exp.training_time_seconds = record.training_time_seconds
         exp.pipeline_hash = record.pipeline_hash
-        exp.finished_at = datetime.utcnow()
-        exp.config_json = record.config_json
+        exp.finished_at = datetime.now(timezone.utc)
+        exp.config_json = merged_cfg
 
         for key, val in record.metrics_flat.items():
             db.add(Metric(experiment_id=experiment_id, name=key, value=val, split="cv"))
@@ -280,7 +298,7 @@ def _run_and_persist(
             if exp:
                 exp.status = "failed"
                 exp.error_message = f"BACKGROUND_ERROR: {exc}"
-                exp.finished_at = datetime.utcnow()
+                exp.finished_at = datetime.now(timezone.utc)
                 db.commit()
         except Exception:
             pass
@@ -368,8 +386,13 @@ def _try_log_mlflow(
 # =============================================================================
 
 @router.get("/projects/{project_id}/experiments", response_model=list[ExperimentOut])
-def list_experiments(project_id: str, db: Session = Depends(get_db)):
+def list_experiments(
+    project_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """Mengambil seluruh eksperimen pada sebuah project."""
+    verify_project_access(project_id, db, current_user)
     exps = (
         db.query(Experiment)
         .filter(Experiment.project_id == project_id)
@@ -380,32 +403,45 @@ def list_experiments(project_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/experiments/{experiment_id}", response_model=ExperimentOut)
-def get_experiment(experiment_id: str, db: Session = Depends(get_db)):
+def get_experiment(
+    experiment_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """Mengambil detail 1 eksperimen spesifik."""
-    exp = db.query(Experiment).filter(Experiment.id == experiment_id).first()
-    if not exp:
-        raise HTTPException(status_code=404, detail="Experiment tidak ditemukan")
-    return exp
+    return verify_experiment_access(experiment_id, db, current_user)
 
 
 @router.get("/experiments/{experiment_id}/metrics", response_model=list[MetricOut])
-def get_metrics(experiment_id: str, db: Session = Depends(get_db)):
+def get_metrics(
+    experiment_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """Mengambil daftar metrik hasil evaluasi eksperimen."""
+    verify_experiment_access(experiment_id, db, current_user)
     return db.query(Metric).filter(Metric.experiment_id == experiment_id).all()
 
 
 @router.get("/experiments/{experiment_id}/artifacts", response_model=list[ArtifactOut])
-def get_artifacts(experiment_id: str, db: Session = Depends(get_db)):
+def get_artifacts(
+    experiment_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """Mengambil daftar file artifak eksperimen."""
+    verify_experiment_access(experiment_id, db, current_user)
     return db.query(Artifact).filter(Artifact.experiment_id == experiment_id).all()
 
 
 @router.get("/experiments/{experiment_id}/confusion-matrix")
-def get_confusion_matrix(experiment_id: str, db: Session = Depends(get_db)):
+def get_confusion_matrix(
+    experiment_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """Mengembalikan Confusion Matrix dalam format JSON."""
-    exp = db.query(Experiment).filter(Experiment.id == experiment_id).first()
-    if not exp:
-        raise HTTPException(status_code=404, detail="Experiment tidak ditemukan")
+    verify_experiment_access(experiment_id, db, current_user)
 
     metrics_art = (
         db.query(Artifact)
@@ -426,11 +462,13 @@ def get_confusion_matrix(experiment_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/experiments/{experiment_id}/residuals")
-def get_residuals(experiment_id: str, db: Session = Depends(get_db)):
+def get_residuals(
+    experiment_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """Mengembalikan Data Residual Actual vs Predicted untuk regresi."""
-    exp = db.query(Experiment).filter(Experiment.id == experiment_id).first()
-    if not exp:
-        raise HTTPException(status_code=404, detail="Experiment tidak ditemukan")
+    verify_experiment_access(experiment_id, db, current_user)
 
     metrics_art = (
         db.query(Artifact)
@@ -451,11 +489,14 @@ def get_residuals(experiment_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/experiments/{experiment_id}/download/{artifact_type}")
-def download_artifact(experiment_id: str, artifact_type: str, db: Session = Depends(get_db)):
+def download_artifact(
+    experiment_id: str,
+    artifact_type: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """Mengunduh file artifak spesifik (misal: pipeline.pkl, config.json, metrics.json)."""
-    exp = db.query(Experiment).filter(Experiment.id == experiment_id).first()
-    if not exp:
-        raise HTTPException(status_code=404, detail="Experiment tidak ditemukan")
+    verify_experiment_access(experiment_id, db, current_user)
 
     art = (
         db.query(Artifact)
@@ -477,13 +518,13 @@ def download_artifact(experiment_id: str, artifact_type: str, db: Session = Depe
 # =============================================================================
 
 @router.get("/experiments/{experiment_id}/code")
-def export_python_code(experiment_id: str, db: Session = Depends(get_db)):
+def export_python_code(
+    experiment_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """Mengekspor Pipeline eksperimen menjadi skrip Python mandiri (.py)."""
-    from db_models import Project
-
-    exp = db.query(Experiment).filter(Experiment.id == experiment_id).first()
-    if not exp:
-        raise HTTPException(status_code=404, detail="Experiment tidak ditemukan")
+    exp = verify_experiment_access(experiment_id, db, current_user)
     if exp.status != "completed":
         raise HTTPException(status_code=400, detail="Hanya eksperimen selesai yang bisa diekspor")
 
@@ -509,7 +550,10 @@ def export_python_code(experiment_id: str, db: Session = Depends(get_db)):
         task_type=project.task_type if project else None,
     )
 
-    filename = f"pipeline_{exp.model_name}_{experiment_id[:8]}.py"
+    filename = _safe_disposition_filename(
+        f"pipeline_{exp.model_name}_{experiment_id[:8]}.py",
+        f"pipeline_{experiment_id[:8]}.py",
+    )
     return PlainTextResponse(
         content=script,
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
@@ -518,19 +562,17 @@ def export_python_code(experiment_id: str, db: Session = Depends(get_db)):
 
 
 @router.post("/experiments/{experiment_id}/select-candidate")
-def select_candidate(experiment_id: str, db: Session = Depends(get_db)):
+def select_candidate(
+    experiment_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role(["admin", "data_scientist"])),
+):
     """Tandai 1 eksperimen sebagai model kandidat terbaik untuk project ini."""
-    from db_models import Project
-
-    exp = db.query(Experiment).filter(Experiment.id == experiment_id).first()
-    if not exp:
-        raise HTTPException(status_code=404, detail="Experiment tidak ditemukan")
+    exp = verify_experiment_access(experiment_id, db, current_user)
     if exp.status != "completed":
         raise HTTPException(status_code=400, detail="Hanya eksperimen selesai yang bisa dipilih")
 
-    project = db.query(Project).filter(Project.id == exp.project_id).first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project tidak ditemukan")
+    project = verify_project_access(exp.project_id, db, current_user)
 
     project.status = f"candidate:{experiment_id}"
     db.commit()
@@ -543,14 +585,13 @@ def select_candidate(experiment_id: str, db: Session = Depends(get_db)):
 # =============================================================================
 
 @router.get("/projects/{project_id}/report")
-def download_report(project_id: str, db: Session = Depends(get_db)):
+def download_report(
+    project_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """Mengekspor dan mengunduh laporan HTML mandiri dari seluruh aktivitas project."""
-    from datetime import timezone
-    from db_models import Project
-
-    project = db.query(Project).filter(Project.id == project_id).first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project tidak ditemukan")
+    project = verify_project_access(project_id, db, current_user)
 
     dataset = (
         db.query(Dataset)
@@ -629,7 +670,10 @@ def download_report(project_id: str, db: Session = Depends(get_db)):
         task_type=project.task_type or "classification",
     )
 
-    filename = f"automl_report_{project.name.replace(' ', '_')}_{project_id[:8]}.html"
+    filename = _safe_disposition_filename(
+        f"automl_report_{project.name.replace(' ', '_')}_{project_id[:8]}.html",
+        f"automl_report_{project_id[:8]}.html",
+    )
     return HTMLResponse(
         content=html,
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
@@ -643,35 +687,32 @@ def download_report(project_id: str, db: Session = Depends(get_db)):
 @router.post("/projects/{project_id}/experiments/tune")
 def tune_hyperparameters(
     project_id: str,
-    payload: dict,
+    payload: HyperparameterTuneCreate,
     db: Session = Depends(get_db),
+    current_user: User = Depends(require_role(["admin", "data_scientist"])),
 ):
     """
     Menjalankan Hyperparameter Optimization (RandomizedSearch + Stratified/KFold CV)
     pada algoritma model ML yang dipilih.
     """
-    import pandas as pd
-    from db_models import Project
     from models.registry import get_estimator
     from preprocessing.pipeline_builder import build_pipeline
     from experiments.tuner import run_hyperparameter_search
 
-    model_name = payload.get("model_name", "random_forest")
-    n_trials = int(payload.get("n_trials", 10))
-    random_seed = int(payload.get("random_seed", 42))
-    cv_folds = int(payload.get("cv_folds", 5))
-    enable_feature_engineering = bool(payload.get("enable_feature_engineering", False))
+    model_name = payload.model_name
+    n_trials = payload.n_trials
+    random_seed = payload.random_seed
+    cv_folds = payload.cv_folds
+    enable_feature_engineering = payload.enable_feature_engineering
 
     # 1. Validasi Project & Dataset
-    project = db.query(Project).filter(Project.id == project_id).first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project tidak ditemukan")
+    project = verify_project_access(project_id, db, current_user)
     if not project.target_column:
         raise HTTPException(status_code=400, detail="Target column belum ditentukan")
 
     task_type = project.task_type or "classification"
     default_metric = "r2" if task_type == "regression" else "f1_weighted"
-    primary_metric = payload.get("primary_metric", default_metric)
+    primary_metric = payload.primary_metric or default_metric
 
     dataset = (
         db.query(Dataset)
@@ -683,7 +724,7 @@ def tune_hyperparameters(
         raise HTTPException(status_code=400, detail="Dataset belum di-profiling")
 
     # 2. Muat Data CSV
-    df = pd.read_csv(dataset.storage_uri)
+    df = read_csv_smart(dataset.storage_uri)
     X = df.drop(columns=[project.target_column])
     y = df[project.target_column]
 

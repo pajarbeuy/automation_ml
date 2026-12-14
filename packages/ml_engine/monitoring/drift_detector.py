@@ -178,6 +178,98 @@ def detect_categorical_drift(
     }
 
 
+def detect_text_drift(
+    baseline_series: pd.Series | list[Any],
+    current_series: pd.Series | list[Any],
+    feature_name: str,
+    oov_threshold: float = 0.30,
+    length_p_threshold: float = 0.05,
+) -> dict[str, Any]:
+    """
+    Mendeteksi drift pada fitur teks (NLP / Sentiment Analysis) melalui:
+    1. Out-of-Vocabulary (OOV) Rate: proporsi token pada data produksi yang tidak ada di kosakata baseline.
+    2. Token Length Shift: uji KS 2-sample pada distribusi jumlah token per dokumen.
+    """
+    import re
+
+    b_s = pd.Series(baseline_series).dropna().astype(str)
+    c_s = pd.Series(current_series).dropna().astype(str)
+
+    if len(b_s) < 3 or len(c_s) < 3:
+        return {
+            "feature_name": feature_name,
+            "dtype": "text",
+            "test_name": "Text OOV & Token Length Drift",
+            "statistic": 0.0,
+            "p_value": 1.0,
+            "threshold": oov_threshold,
+            "oov_rate": 0.0,
+            "baseline_avg_tokens": 0.0,
+            "current_avg_tokens": 0.0,
+            "drift_detected": False,
+            "status": "INSUFFICIENT_DATA",
+            "distribution_chart": [],
+        }
+
+    def _tokenize(text: str) -> list[str]:
+        return re.findall(r"[a-zA-Z0-9]+", text.lower())
+
+    b_tokens_list = [_tokenize(t) for t in b_s]
+    c_tokens_list = [_tokenize(t) for t in c_s]
+
+    baseline_vocab = {tok for toks in b_tokens_list for tok in toks}
+    all_current_tokens = [tok for toks in c_tokens_list for tok in toks]
+
+    if all_current_tokens:
+        oov_count = sum(1 for tok in all_current_tokens if tok not in baseline_vocab)
+        oov_rate = float(oov_count / len(all_current_tokens))
+    else:
+        oov_rate = 0.0
+
+    b_lengths = np.array([len(toks) for toks in b_tokens_list], dtype=float)
+    c_lengths = np.array([len(toks) for toks in c_tokens_list], dtype=float)
+
+    ks_res = stats.ks_2samp(b_lengths, c_lengths)
+    ks_p = float(ks_res.pvalue)
+
+    is_oov_drift = oov_rate >= oov_threshold
+    is_len_drift = ks_p < length_p_threshold
+    is_drift = bool(is_oov_drift or is_len_drift)
+    status_label = "DRIFT" if is_drift else ("MODERATE" if oov_rate >= (oov_threshold * 0.5) else "STABLE")
+
+    # Histogram distribusi panjang token
+    min_len = min(float(np.min(b_lengths)), float(np.min(c_lengths)))
+    max_len = max(float(np.max(b_lengths)), float(np.max(c_lengths)))
+    chart_data = []
+    if min_len < max_len:
+        bins = np.linspace(min_len, max_len, 7)
+        b_hist, _ = np.histogram(b_lengths, bins=bins)
+        c_hist, _ = np.histogram(c_lengths, bins=bins)
+        b_pct = (b_hist / len(b_lengths)) * 100
+        c_pct = (c_hist / len(c_lengths)) * 100
+        for i in range(len(bins) - 1):
+            chart_data.append({
+                "bin": f"{round(float(bins[i]), 1)} - {round(float(bins[i + 1]), 1)} tokens",
+                "baseline_pct": round(float(b_pct[i]), 2),
+                "current_pct": round(float(c_pct[i]), 2),
+            })
+
+    return {
+        "feature_name": feature_name,
+        "dtype": "text",
+        "test_name": "Text OOV & Token Length Drift",
+        "statistic": round(oov_rate, 4),
+        "p_value": round(ks_p, 4),
+        "threshold": oov_threshold,
+        "oov_rate": round(oov_rate, 4),
+        "baseline_avg_tokens": round(float(np.mean(b_lengths)), 2),
+        "current_avg_tokens": round(float(np.mean(c_lengths)), 2),
+        "drift_detected": is_drift,
+        "status": status_label,
+        "distribution_chart": chart_data,
+    }
+
+
 def compute_dataset_drift(
     baseline_df: pd.DataFrame,
     current_df: pd.DataFrame,
@@ -211,6 +303,8 @@ def compute_dataset_drift(
 
         if dtype == "numeric":
             res = detect_numeric_drift(b_series, c_series, feature_name=col)
+        elif dtype == "text":
+            res = detect_text_drift(b_series, c_series, feature_name=col)
         else:
             res = detect_categorical_drift(b_series, c_series, feature_name=col)
 

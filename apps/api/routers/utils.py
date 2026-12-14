@@ -4,12 +4,24 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pandas as pd
+
 _PKG = str(Path(__file__).parent.parent.parent / "packages" / "ml_engine")
 
 if _PKG not in sys.path:
     sys.path.insert(0, _PKG)
 
 from profiling.profiler import DatasetProfile, FeatureProfile
+
+
+def read_csv_smart(path_or_buf) -> pd.DataFrame:
+    """Read a CSV file with automatic fallback for semicolon/tab delimiters."""
+    df = pd.read_csv(path_or_buf)
+    if len(df.columns) == 1 and any(sep in str(df.columns[0]) for sep in (";", "\t")):
+        if hasattr(path_or_buf, "seek"):
+            path_or_buf.seek(0)
+        df = pd.read_csv(path_or_buf, sep=None, engine="python")
+    return df
 
 
 def features_from_profile_json(profile_json: dict) -> list[FeatureProfile]:

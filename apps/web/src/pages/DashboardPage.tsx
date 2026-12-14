@@ -1,10 +1,12 @@
 import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Plus, Brain, FolderOpen, Trash2, ChevronRight, Zap, Clock, Target, TrendingUp, CheckCircle2 } from 'lucide-react';
-import { listProjects, createProject, deleteProject } from '../api/client';
+import { Plus, Brain, FolderOpen, Trash2, ChevronRight, Zap, Clock, Target, TrendingUp, CheckCircle2, LogOut, MessageSquare, AlertCircle } from 'lucide-react';
+import { listProjects, createProject, deleteProject, getErrorMessage } from '../api/client';
+import { useAuth } from '../context/useAuth';
 import type { Project } from '../types';
 
 function statusColor(status: string): string {
+  if (status.startsWith('candidate:')) return 'badge-success';
   switch (status) {
     case 'completed': return 'badge-success';
     case 'running': return 'badge-info';
@@ -14,23 +16,39 @@ function statusColor(status: string): string {
   }
 }
 
+function statusLabel(status: string): string {
+  if (status.startsWith('candidate:')) return 'Candidate Selected';
+  return status;
+}
+
+function taskTypeLabel(taskType?: string): string {
+  if (taskType === 'regression') return 'Regression';
+  if (taskType === 'sentiment_analysis' || taskType === 'nlp') return 'Sentiment Analysis';
+  return 'Classification';
+}
+
 export function DashboardPage() {
   const navigate = useNavigate();
+  const { user, logout } = useAuth();
   const [projects, setProjects] = useState<Project[]>([]);
   const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
   const [form, setForm] = useState({ name: '', description: '', taskType: 'classification' });
   const [creating, setCreating] = useState(false);
+  const [dashboardError, setDashboardError] = useState<string | null>(null);
+  const [createError, setCreateError] = useState<string | null>(null);
 
   useEffect(() => {
     listProjects()
       .then(setProjects)
+      .catch(err => setDashboardError(getErrorMessage(err)))
       .finally(() => setLoading(false));
   }, []);
 
   const handleCreate = async () => {
     if (!form.name.trim()) return;
     setCreating(true);
+    setCreateError(null);
     try {
       const project = await createProject({
         name: form.name,
@@ -38,6 +56,8 @@ export function DashboardPage() {
         task_type: form.taskType,
       });
       navigate(`/projects/${project.id}/upload`);
+    } catch (err) {
+      setCreateError(getErrorMessage(err));
     } finally {
       setCreating(false);
     }
@@ -46,8 +66,13 @@ export function DashboardPage() {
   const handleDelete = async (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
     if (!confirm('Delete this project and all its data?')) return;
-    await deleteProject(id);
-    setProjects(p => p.filter(x => x.id !== id));
+    setDashboardError(null);
+    try {
+      await deleteProject(id);
+      setProjects(p => p.filter(x => x.id !== id));
+    } catch (err) {
+      setDashboardError(getErrorMessage(err));
+    }
   };
 
   return (
@@ -76,13 +101,34 @@ export function DashboardPage() {
             </div>
           </div>
         </div>
-        <button
-          id="new-project-btn"
-          className="btn btn-primary"
-          onClick={() => setShowModal(true)}
-        >
-          <Plus size={16} /> New Project
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+          {user && (
+            <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#dde5ef] border border-[#cbd5e1] text-xs">
+              <div className="flex h-6 w-6 items-center justify-center rounded-lg bg-indigo-700 text-white font-bold text-[10px]">
+                {user.username.charAt(0).toUpperCase()}
+              </div>
+              <span className="font-semibold text-slate-800">{user.username}</span>
+              <span className="text-[10px] text-slate-500 capitalize">({user.role.replace('_', ' ')})</span>
+              <button
+                onClick={() => {
+                  logout();
+                  navigate('/login');
+                }}
+                title="Keluar (Logout)"
+                className="ml-1 p-1 text-slate-400 hover:text-red-600 rounded transition-colors"
+              >
+                <LogOut size={14} />
+              </button>
+            </div>
+          )}
+          <button
+            id="new-project-btn"
+            className="btn btn-primary"
+            onClick={() => { setCreateError(null); setShowModal(true); }}
+          >
+            <Plus size={16} /> New Project
+          </button>
+        </div>
       </div>
 
       {/* Hero banner */}
@@ -120,6 +166,12 @@ export function DashboardPage() {
 
       {/* Projects grid */}
       <div className="container" style={{ padding: '2rem 2rem' }}>
+        {dashboardError && (
+          <div className="alert alert-danger" style={{ marginBottom: '1.25rem' }}>
+            <AlertCircle size={16} />
+            <span>{dashboardError}</span>
+          </div>
+        )}
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '1.25rem' }}>
           <h2 style={{ fontSize: '1.1rem', fontWeight: 600 }}>Projects</h2>
           <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
@@ -165,20 +217,24 @@ export function DashboardPage() {
                     width: 36, height: 36,
                     background: p.task_type === 'regression'
                       ? 'linear-gradient(135deg, rgba(16,185,129,0.3), rgba(59,130,246,0.3))'
-                      : 'linear-gradient(135deg, rgba(99,102,241,0.3), rgba(168,85,247,0.3))',
+                      : (p.task_type === 'sentiment_analysis' || p.task_type === 'nlp')
+                        ? 'linear-gradient(135deg, rgba(14,165,233,0.3), rgba(99,102,241,0.3))'
+                        : 'linear-gradient(135deg, rgba(99,102,241,0.3), rgba(168,85,247,0.3))',
                     borderRadius: 10, display: 'flex', alignItems: 'center', justifyContent: 'center',
                     border: '1px solid rgba(99,102,241,0.3)',
                   }}>
                     {p.task_type === 'regression' ? (
                       <TrendingUp size={16} color="#10b981" />
+                    ) : (p.task_type === 'sentiment_analysis' || p.task_type === 'nlp') ? (
+                      <MessageSquare size={16} color="#0ea5e9" />
                     ) : (
                       <Target size={16} color="var(--accent-hover)" />
                     )}
                   </div>
                   <div>
                     <div style={{ fontWeight: 600, fontSize: '0.95rem' }}>{p.name}</div>
-                    <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', textTransform: 'capitalize' }}>
-                      {p.task_type || 'classification'}
+                    <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                      {taskTypeLabel(p.task_type)}
                     </div>
                   </div>
                 </div>
@@ -190,7 +246,7 @@ export function DashboardPage() {
                 )}
 
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.875rem' }}>
-                  <span className={`badge ${statusColor(p.status)}`}>{p.status}</span>
+                  <span className={`badge ${statusColor(p.status)}`}>{statusLabel(p.status)}</span>
                   {p.target_column && (
                     <span className="badge badge-muted">target: {p.target_column}</span>
                   )}
@@ -223,6 +279,13 @@ export function DashboardPage() {
           >
             <h3 style={{ marginBottom: '1.25rem' }}>New Project</h3>
 
+            {createError && (
+              <div className="alert alert-danger" style={{ marginBottom: '1rem', fontSize: '0.82rem' }}>
+                <AlertCircle size={15} />
+                <span>{createError}</span>
+              </div>
+            )}
+
             <div className="form-group" style={{ marginBottom: '1rem' }}>
               <label className="label">Project Name *</label>
               <input
@@ -237,7 +300,7 @@ export function DashboardPage() {
 
             <div className="form-group" style={{ marginBottom: '1.25rem' }}>
               <label className="label">Task Type (Jenis Tugas ML) *</label>
-              <div className="grid-2" style={{ gap: '0.75rem' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '0.75rem' }}>
                 {/* Classification Radio Card */}
                 <div
                   onClick={() => setForm(f => ({ ...f, taskType: 'classification' }))}
@@ -323,6 +386,50 @@ export function DashboardPage() {
                   </div>
                   <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', lineHeight: 1.4 }}>
                     Prediksi angka kontinu (misal: Harga Rumah, Usia, Gaji)
+                  </div>
+                </div>
+
+                {/* Sentiment Analysis Radio Card */}
+                <div
+                  onClick={() => setForm(f => ({ ...f, taskType: 'sentiment_analysis' }))}
+                  style={{
+                    padding: '0.85rem 1rem',
+                    borderRadius: '10px',
+                    border: form.taskType === 'sentiment_analysis'
+                      ? '2px solid var(--accent)'
+                      : '1.5px solid var(--border)',
+                    background: form.taskType === 'sentiment_analysis'
+                      ? 'rgba(67, 56, 202, 0.08)'
+                      : 'var(--bg-card)',
+                    boxShadow: form.taskType === 'sentiment_analysis'
+                      ? '0 0 0 1px var(--accent), 0 2px 8px rgba(67, 56, 202, 0.15)'
+                      : 'var(--neu-raised-sm)',
+                    cursor: 'pointer',
+                    transition: 'all 0.15s ease',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    justifyContent: 'space-between',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.35rem' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+                      <MessageSquare size={16} color={form.taskType === 'sentiment_analysis' ? 'var(--accent)' : 'var(--text-muted)'} />
+                      <span style={{
+                        fontWeight: 700,
+                        fontSize: '0.9rem',
+                        color: form.taskType === 'sentiment_analysis' ? 'var(--accent)' : 'var(--text-primary)',
+                      }}>
+                        Sentiment
+                      </span>
+                    </div>
+                    {form.taskType === 'sentiment_analysis' ? (
+                      <CheckCircle2 size={16} color="var(--accent)" />
+                    ) : (
+                      <div style={{ width: 14, height: 14, borderRadius: '50%', border: '1.5px solid #94a3b8' }} />
+                    )}
+                  </div>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', lineHeight: 1.4 }}>
+                    Klasifikasi sentimen teks ulasan (Positif / Negatif / Netral)
                   </div>
                 </div>
               </div>

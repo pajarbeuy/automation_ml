@@ -27,9 +27,9 @@ from sklearn.preprocessing import (
     RobustScaler,
     StandardScaler,
 )
-
+from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
 from preprocessing.transformers import FrequencyEncoder, Winsorizer
-
+from preprocessing.text_transformers import TextCleanerTransformer, get_sentiment_stopwords
 
 # =============================================================================
 # BAGIAN 1: PEMETAAN AKSI USER (DECISION) KE OBJEK SCIKIT-LEARN
@@ -130,8 +130,8 @@ def build_pipeline(
 
     numeric_cols: list[str] = []
     categorical_cols: list[str] = []
+    text_cols: list[str] = []
     drop_cols: set[str] = set()
-
     # 2. Pengelompokan jenis kolom & pengidentifikasian kolom yang dibuang (drop)
     for f in profile_features:
         col_decisions = idx.get(f.name, {})
@@ -141,28 +141,30 @@ def build_pipeline(
         encoding_action = col_decisions.get("encoding", "one_hot_encoding")
         scaling_action = col_decisions.get("scaling", "standard_scaling")
 
-        # Jika aksi user memilih drop_column
-        if missing_action == "drop_column" or encoding_action == "drop_column":
+        # Jika aksi user memilih drop_column pada kategori APAPUN (data_leakage, missing_value, encoding, dll)
+        if any(action == "drop_column" for action in col_decisions.values()):
             drop_cols.add(f.name)
             continue
 
-        # Klasifikasikan fitur ke numerik atau kategorikal
+        # Klasifikasikan fitur ke numerik, kategorikal, atau teks
         if f.dtype == "numeric" and not f.constant:
             numeric_cols.append(f.name)
         elif f.dtype in ("categorical", "boolean") and not f.constant:
             categorical_cols.append(f.name)
+        elif f.dtype == "text" and not f.constant:
+            text_cols.append(f.name)
         # Catatan: Kolom konstanta, datetime, atau ID dilompati
-
     transformers = []
     config_json: dict[str, Any] = {
         "numeric_columns": numeric_cols,
         "categorical_columns": categorical_cols,
+        "text_columns": text_cols,
         "dropped_columns": list(drop_cols),
         "numeric_config": {},
         "categorical_config": {},
+        "text_config": {},
         "enable_feature_engineering": enable_feature_engineering,
     }
-
     # 3. Membangun Sub-Pipeline untuk Kolom Numerik
     if numeric_cols:
         for col in numeric_cols:
@@ -229,6 +231,116 @@ def build_pipeline(
                 "encoding": col_encoding,
             }
 
+    # 4b. Membangun Sub-Pipeline untuk Kolom Teks (NLP / Sentimen)
+    feature_map = {f.name: f for f in profile_features}
+    dataset_dec = idx.get("__dataset__", {})
+    if text_cols:
+        for col in text_cols:
+            col_dec = {**dataset_dec, **idx.get(col, {})}
+            has_nlp_decisions = any(
+                k in col_dec
+                for k in ("text_cleaning", "text_vectorization", "text_ngrams", "text_stopwords")
+            )
+            fp = feature_map.get(col)
+            unique_count = fp.unique_count if fp is not None else 0
+
+            col_cleaning = col_dec.get("text_cleaning", "full_text_clean")
+            col_vec = col_dec.get("text_vectorization", "sublinear_tfidf")
+            col_ngrams = col_dec.get("text_ngrams", "unigram_bigram")
+            col_stopwords = col_dec.get("text_stopwords", "negation_preserving_stopwords")
+
+            # Langkah A: Pembersihan Teks (TextCleanerTransformer)
+            if col_cleaning == "basic_lowercase":
+                cleaner = TextCleanerTransformer(
+                    lowercase=True,
+                    strip_urls=False,
+                    strip_html=False,
+                    strip_special_chars=False,
+                )
+            elif col_cleaning == "leave_unchanged":
+                cleaner = TextCleanerTransformer(
+                    lowercase=False,
+                    strip_urls=False,
+                    strip_html=False,
+                    strip_special_chars=False,
+                )
+            else:  # full_text_clean (default)
+                cleaner = TextCleanerTransformer(
+                    lowercase=True,
+                    strip_urls=True,
+                    strip_html=True,
+                    strip_special_chars=True,
+                )
+
+            # Langkah B: N-gram & Analyzer
+            if col_vec == "char_ngram_tfidf" or col_ngrams == "char_3_5":
+                analyzer = "char_wb"
+                ngram_range = (3, 5)
+            elif col_ngrams == "unigram_only":
+                analyzer = "word"
+                ngram_range = (1, 1)
+            else:
+                analyzer = "word"
+                ngram_range = (1, 2)
+
+            # Langkah C: Stopwords (char_wb tidak memakai word stopwords)
+            if analyzer == "char_wb" or col_stopwords == "keep_all_stopwords":
+                stop_words = None
+            else:
+                stop_words = get_sentiment_stopwords()
+
+            # Langkah D: Adaptive min_df agar dataset kecil tidak gagal empty vocabulary
+            if not has_nlp_decisions:
+                min_df = 1 if (0 < unique_count < 10) else 2
+            elif col_vec == "sublinear_tfidf":
+                min_df = 1 if unique_count < 30 else (2 if unique_count < 100 else 3)
+            else:
+                min_df = 1 if unique_count < 30 else 2
+
+            # Langkah E: Vectorizer (fit strictly inside CV training folds)
+            if col_vec == "count_vectorizer":
+                vectorizer: Any = CountVectorizer(
+                    ngram_range=ngram_range,
+                    min_df=min_df,
+                    analyzer=analyzer,
+                    stop_words=stop_words,
+                )
+                sublinear_tf = False
+            elif col_vec == "standard_tfidf":
+                vectorizer = TfidfVectorizer(
+                    ngram_range=ngram_range,
+                    min_df=min_df,
+                    sublinear_tf=False,
+                    analyzer=analyzer,
+                    stop_words=stop_words,
+                )
+                sublinear_tf = False
+            else:  # sublinear_tfidf or char_ngram_tfidf
+                vectorizer = TfidfVectorizer(
+                    ngram_range=ngram_range,
+                    min_df=min_df,
+                    sublinear_tf=True,
+                    analyzer=analyzer,
+                    stop_words=stop_words,
+                )
+                sublinear_tf = True
+
+            col_pipe = Pipeline([
+                ("cleaner", cleaner),
+                ("vectorizer", vectorizer),
+            ])
+            transformers.append((f"text_{col}", col_pipe, col))
+            config_json["text_config"][col] = {
+                "cleaning": col_cleaning,
+                "vectorizer": col_vec if has_nlp_decisions else "tfidf",
+                "ngrams": col_ngrams,
+                "stopwords": col_stopwords,
+                "analyzer": analyzer,
+                "ngram_range": list(ngram_range),
+                "min_df": min_df,
+                "sublinear_tf": sublinear_tf,
+            }
+
     # 5. Menggabungkan Semua Preprocessing dengan ColumnTransformer
     preprocessor = ColumnTransformer(
         transformers=transformers,
@@ -274,15 +386,64 @@ def get_pipeline_steps_description(pipeline: Pipeline) -> list[str]:
     preprocessor: ColumnTransformer = pipeline.named_steps["preprocessor"]
     steps = []
     for name, transformer, columns in preprocessor.transformers:
+        n_cols = 1 if isinstance(columns, str) else len(columns)
         if transformer in ("drop", "passthrough"):
-            steps.append(f"{name}: {transformer} ({len(columns)} col(s))")
+            steps.append(f"{name}: {transformer} ({n_cols} col(s))")
         elif hasattr(transformer, "steps"):
             sub = " -> ".join(sname for sname, _ in transformer.steps)
-            steps.append(f"{name}: {sub} ({len(columns)} col(s))")
+            steps.append(f"{name}: {sub} ({n_cols} col(s))")
         else:
-            steps.append(f"{name}: {type(transformer).__name__} ({len(columns)} col(s))")
+            steps.append(f"{name}: {type(transformer).__name__} ({n_cols} col(s))")
     model_name = type(pipeline.named_steps["model"]).__name__
     steps.append(f"model: {model_name}")
     return steps
 
+
+
+def build_nlp_sentiment_pipeline(
+    text_column: str,
+    model_estimator: Any,
+    vectorizer_type: str = "tfidf",
+    ngram_range: tuple[int, int] = (1, 2),
+    min_df: int | float = 2,
+    sublinear_tf: bool = True,
+) -> tuple[Pipeline, dict[str, Any]]:
+    """
+    Construct a dedicated NLP sentiment pipeline for a single text column.
+    Guarantees strict zero-leakage fold fitting.
+    """
+    cleaner = TextCleanerTransformer(lowercase=True)
+    if vectorizer_type == "count":
+        vectorizer = CountVectorizer(
+            ngram_range=ngram_range,
+            min_df=min_df,
+            stop_words=get_sentiment_stopwords(),
+        )
+    else:
+        vectorizer = TfidfVectorizer(
+            ngram_range=ngram_range,
+            min_df=min_df,
+            sublinear_tf=sublinear_tf,
+            stop_words=get_sentiment_stopwords(),
+        )
+
+    pipeline = Pipeline([
+        ("cleaner", cleaner),
+        ("vectorizer", vectorizer),
+        ("model", model_estimator),
+    ])
+
+    config_json = {
+        "task_type": "sentiment_analysis",
+        "text_column": text_column,
+        "vectorizer": vectorizer_type,
+        "ngram_range": list(ngram_range),
+        "min_df": min_df,
+        "sublinear_tf": sublinear_tf,
+        "model": {
+            "name": type(model_estimator).__name__,
+            "params": model_estimator.get_params(),
+        },
+    }
+    return pipeline, config_json
 
