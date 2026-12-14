@@ -28,6 +28,7 @@ from sqlalchemy.pool import StaticPool
 
 from main import app
 from database import Base, get_db
+from security import create_access_token, get_or_create_default_user
 
 
 # Database in-memory khusus untuk pengujian kontrak API terisolasi
@@ -55,7 +56,14 @@ def client():
 
     app.dependency_overrides[get_db] = override_get_db
 
-    with TestClient(app) as test_client:
+    db = TestingSessionLocal()
+    admin_user = get_or_create_default_user(db)
+    token = create_access_token(
+        {"sub": admin_user.id, "email": admin_user.email, "role": admin_user.role, "tenant_id": admin_user.tenant_id}
+    )
+    db.close()
+
+    with TestClient(app, headers={"Authorization": f"Bearer {token}"}) as test_client:
         yield test_client
 
     # Bersihkan tabel setelah tes selesai
@@ -204,10 +212,17 @@ def test_contract_submit_decision_missing_required_fields(client):
 
 
 def test_contract_list_decisions_empty(client):
-    """GET /api/projects/{project_id}/decisions harus mengembalikan list (bisa kosong 200 OK)."""
-    response = client.get("/api/projects/unknown-proj/decisions")
+    """GET /api/projects/{project_id}/decisions pada project baru harus mengembalikan list kosong 200 OK, dan 404 untuk project tidak ada."""
+    create_res = client.post("/api/projects", json={"name": "Empty Decisions Project"})
+    proj_id = create_res.json()["id"]
+
+    response = client.get(f"/api/projects/{proj_id}/decisions")
     assert response.status_code == 200
     assert isinstance(response.json(), list)
+    assert response.json() == []
+
+    unknown_resp = client.get("/api/projects/unknown-proj/decisions")
+    assert unknown_resp.status_code == 404
 
 
 def test_contract_delete_non_existent_decision(client):

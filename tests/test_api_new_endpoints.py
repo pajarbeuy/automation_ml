@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "packages" / "ml_engine"))
 
 from database import Base, get_db
 from main import app
+from security import create_access_token, get_or_create_default_user
 
 test_engine = create_engine(
     "sqlite:///:memory:",
@@ -40,7 +41,14 @@ def client():
             db.close()
 
     app.dependency_overrides[get_db] = override_get_db
-    with TestClient(app) as c:
+    db = TestingSessionLocal()
+    admin_user = get_or_create_default_user(db)
+    token = create_access_token(
+        {"sub": admin_user.id, "email": admin_user.email, "role": admin_user.role, "tenant_id": admin_user.tenant_id}
+    )
+    db.close()
+
+    with TestClient(app, headers={"Authorization": f"Bearer {token}"}) as c:
         yield c
     app.dependency_overrides.clear()
 
