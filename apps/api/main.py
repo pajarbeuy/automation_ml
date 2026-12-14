@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import logging
 import sys
 import os
+
+logger = logging.getLogger(__name__)
 
 # Add packages/ml_engine to PYTHONPATH
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "packages", "ml_engine"))
@@ -94,6 +97,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 app.include_router(projects.router, prefix="/api")
@@ -112,13 +116,14 @@ app.include_router(meta_learning.router, prefix="/api")
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "version": "0.1.0"}
+    return {"status": "ok", "version": app.version}
 
 
 @app.exception_handler(Exception)
-async def global_exception_handler(request, exc: Exception):
+async def global_exception_handler(request: Request, exc: Exception):
+    logger.exception("Unhandled server error on %s %s", request.method, request.url.path)
     return JSONResponse(
         status_code=500,
-        content={"detail": f"Internal server error: {str(exc)}"},
+        content={"detail": "Internal server error"},
     )
 

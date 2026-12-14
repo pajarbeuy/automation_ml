@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import logging
 import os
+import re
 import sys
+import uuid
 from pathlib import Path
 
 import pandas as pd
@@ -11,7 +15,9 @@ from sqlalchemy.orm import Session
 
 from config import settings
 from database import get_db
-from db_models import Dataset, Project
+from db_models import Dataset, Project, User
+from security import get_current_user, require_role, verify_dataset_access, verify_project_access
+from routers.utils import read_csv_smart
 
 
 # ML engine path resolution
@@ -24,11 +30,19 @@ from profiling.profiler import profile_dataset
 from eda.charts import build_eda
 from schemas import DatasetOut, DatasetProfileOut, DatasetEDAOut
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["datasets"])
 
 
 def _file_hash(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()[:16]
+
+
+def _sanitize_filename(raw_name: str | None) -> str:
+    """Strip directory components and unsafe characters from uploaded filenames."""
+    base = Path((raw_name or "dataset.csv").replace("\\", "/")).name
+    base = re.sub(r"[^A-Za-z0-9._-]", "_", base).lstrip(".")
+    return base or "dataset.csv"
 
 
 @router.post(
@@ -41,10 +55,9 @@ async def upload_dataset(
     target_column: str = Form(...),
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
+    current_user: User = Depends(require_role(["admin", "data_scientist"])),
 ):
-    project = db.query(Project).filter(Project.id == project_id).first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
+    project = verify_project_access(project_id, db, current_user)
 
     content = await file.read()
     if not content or len(content.strip()) == 0:
@@ -52,19 +65,9 @@ async def upload_dataset(
 
     content_hash = _file_hash(content)
 
-    # Persist raw CSV (immutable — never modified)
-    dataset_dir = Path(settings.storage_path) / "datasets" / project_id
-    dataset_dir.mkdir(parents=True, exist_ok=True)
-    filename = file.filename or "dataset.csv"
-    dest = dataset_dir / filename
-    with open(dest, "wb") as f:
-        f.write(content)
-
-    # Parse CSV dengan toleransi delimiter
+    # Parse CSV dengan toleransi delimiter sebelum menulis ke disk
     try:
-        df = pd.read_csv(str(dest))
-        if len(df.columns) == 1 and any(sep in str(df.columns[0]) for sep in [";", "\t"]):
-            df = pd.read_csv(str(dest), sep=None, engine="python")
+        df = read_csv_smart(io.BytesIO(content))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Gagal mem-parsing file CSV: {exc}")
 
@@ -90,16 +93,28 @@ async def upload_dataset(
             detail=f"Kolom target '{target_column}' tidak memiliki data (seluruh nilainya kosong atau NaN).",
         )
 
-    # Validasi kelas target untuk tugas klasifikasi
+    # Validasi kelas target untuk tugas klasifikasi & NLP/sentimen
     n_classes = clean_target.nunique()
-    if project.task_type == "classification" and n_classes <= 1:
+    if project.task_type in ("classification", "sentiment_analysis", "nlp") and n_classes <= 1:
         raise HTTPException(
             status_code=400,
             detail=f"Kolom target '{target_column}' hanya memiliki {n_classes} kelas unik. Model klasifikasi membutuhkan minimal 2 kelas berbeda.",
         )
 
+    # Persist raw CSV (immutable — never modified or overwritten)
+    dataset_dir = (Path(settings.storage_path) / "datasets" / project_id).resolve()
+    dataset_dir.mkdir(parents=True, exist_ok=True)
+    safe_filename = _sanitize_filename(file.filename)
+    stored_filename = f"{uuid.uuid4().hex[:12]}_{safe_filename}"
+    dest = (dataset_dir / stored_filename).resolve()
+    if not dest.is_relative_to(dataset_dir):
+        raise HTTPException(status_code=400, detail="Nama file tidak valid.")
+    with open(dest, "wb") as f:
+        f.write(content)
+    filename = safe_filename
+
     try:
-        profile = profile_dataset(df, target_column)
+        profile = profile_dataset(df, target_column, task_type=project.task_type)
         profile_dict = profile.to_dict()
 
         # Run text profiling if text columns exist or project is sentiment analysis
@@ -117,8 +132,12 @@ async def upload_dataset(
                 pass
 
         eda_dict = build_eda(df, profile)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Profiling failed: {exc}")
+    except Exception:
+        logger.exception("Dataset profiling failed for project %s", project_id)
+        raise HTTPException(
+            status_code=500,
+            detail="Profiling dataset gagal diproses. Pastikan format file CSV valid.",
+        )
 
     # Update project target
     project.target_column = target_column
@@ -142,21 +161,28 @@ async def upload_dataset(
 
 
 @router.get("/datasets/{dataset_id}/profile", response_model=DatasetProfileOut)
-def get_profile(dataset_id: str, db: Session = Depends(get_db)):
-    dataset = db.query(Dataset).filter(Dataset.id == dataset_id).first()
-    if not dataset:
-        raise HTTPException(status_code=404, detail="Dataset not found")
-    return dataset
+def get_profile(
+    dataset_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return verify_dataset_access(dataset_id, db, current_user)
 
 
 @router.get("/datasets/{dataset_id}/eda", response_model=DatasetEDAOut)
-def get_eda(dataset_id: str, db: Session = Depends(get_db)):
-    dataset = db.query(Dataset).filter(Dataset.id == dataset_id).first()
-    if not dataset:
-        raise HTTPException(status_code=404, detail="Dataset not found")
-    return dataset
+def get_eda(
+    dataset_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return verify_dataset_access(dataset_id, db, current_user)
 
 
 @router.get("/projects/{project_id}/datasets", response_model=list[DatasetOut])
-def list_datasets(project_id: str, db: Session = Depends(get_db)):
+def list_datasets(
+    project_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    verify_project_access(project_id, db, current_user)
     return db.query(Dataset).filter(Dataset.project_id == project_id).all()

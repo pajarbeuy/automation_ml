@@ -16,7 +16,7 @@ import platform
 import sys
 import time
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -117,15 +117,17 @@ def run_experiment(
     Return:
         ExperimentRecord -> Objek hasil lengkap eksperimen.
     """
-    started_at = datetime.utcnow().isoformat()
+    started_at = datetime.now(timezone.utc).isoformat()
     artifacts: list[dict] = []
     error_message: str | None = None
 
     # -------------------------------------------------------------------------
-    # TAHAP 1: Memuat Data CSV
+    # TAHAP 1: Memuat Data CSV (dengan toleransi delimiter ; / \t)
     # -------------------------------------------------------------------------
     try:
         df = pd.read_csv(dataset_path)
+        if len(df.columns) == 1 and any(sep in str(df.columns[0]) for sep in (";", "\t")):
+            df = pd.read_csv(dataset_path, sep=None, engine="python")
     except Exception as exc:
         return _failed_record(
             experiment_id, project_id, dataset_id, model_name, random_seed,
@@ -225,7 +227,7 @@ def run_experiment(
     except Exception:
         pass  # Non-fatal error jika penyimpanan pickle gagal
 
-    finished_at = datetime.utcnow().isoformat()
+    finished_at = datetime.now(timezone.utc).isoformat()
     fold_metrics = [asdict(fr) for fr in result.fold_results]
 
     record = ExperimentRecord(
@@ -285,7 +287,7 @@ def _failed_record(
         pipeline_hash=pipeline_hash,
         status="failed",
         started_at=started_at,
-        finished_at=datetime.utcnow().isoformat(),
+        finished_at=datetime.now(timezone.utc).isoformat(),
         training_time_seconds=None,
         error_message=error_message,
         metrics_flat={},

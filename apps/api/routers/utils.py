@@ -12,6 +12,18 @@ if _PKG not in sys.path:
 from profiling.profiler import DatasetProfile, FeatureProfile
 
 
+def read_csv_smart(path_or_buf) -> "pd.DataFrame":
+    """Read a CSV file with automatic fallback for semicolon/tab delimiters."""
+    import pandas as pd
+
+    df = pd.read_csv(path_or_buf)
+    if len(df.columns) == 1 and any(sep in str(df.columns[0]) for sep in (";", "\t")):
+        if hasattr(path_or_buf, "seek"):
+            path_or_buf.seek(0)
+        df = pd.read_csv(path_or_buf, sep=None, engine="python")
+    return df
+
+
 def features_from_profile_json(profile_json: dict) -> list[FeatureProfile]:
     """Reconstruct FeatureProfile list from stored profile JSON."""
     import dataclasses

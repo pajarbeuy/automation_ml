@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import os
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", case_sensitive=False)
     database_url: str = "postgresql+psycopg2://automl:automl_secret@localhost:5432/automl_db"
     storage_path: str = "./storage"
     cors_origins: str = "http://localhost:5173,http://localhost:3000"
@@ -35,10 +36,6 @@ class Settings(BaseSettings):
     @property
     def cors_origins_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",")]
-
-    class Config:
-        env_file = ".env"
-        case_sensitive = False
 
 
 settings = Settings()

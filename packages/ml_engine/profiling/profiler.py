@@ -76,10 +76,10 @@ class DatasetProfile:
 # 2. HELPER KEPUTUSAN TIPE DATA & OUTLIER
 # =============================================================================
 
-def _detect_dtype(series: pd.Series) -> str:
+def _detect_dtype(series: pd.Series, task_type: str | None = None) -> str:
     """
     Mendeteksi tipe data semantik dari satu kolom Pandas secara otomatis.
-    Pilihan tipe: 'boolean', 'datetime', 'numeric', 'identifier', 'categorical', 'unknown'.
+    Pilihan tipe: 'boolean', 'datetime', 'numeric', 'identifier', 'text', 'categorical', 'unknown'.
     """
     # 1. Cek apakah boolean (True/False atau 0/1)
     if series.dtype == bool or (
@@ -122,12 +122,23 @@ def _detect_dtype(series: pd.Series) -> str:
 
         # Heuristik ID unik untuk kolom string (misal: user_id, uuid, token)
         # Threshold 95% konsisten dengan IDENTIFIER_UNIQUE_RATIO_THRESHOLD di leakage_detector.py
-        n_non_null = len(series.dropna())
+        non_null = series.dropna()
+        n_non_null = len(non_null)
         if n_non_null > 20:
             unique_ratio = series.nunique() / n_non_null
             is_id_name = any(k in str(series.name or "").lower() for k in ("id", "uuid", "guid", "pk", "key", "code", "hash", "token"))
             if unique_ratio >= 0.95 and is_id_name:
                 return "identifier"
+
+        # Heuristik kolom teks bebas / NLP (kalimat ulasan, komentar, dsb.)
+        if n_non_null > 0:
+            sample_str = non_null.astype(str).head(200)
+            avg_words = float(sample_str.str.split().str.len().mean())
+            avg_chars = float(sample_str.str.len().mean())
+            if avg_words >= 3.0 or (avg_chars >= 30.0 and avg_words >= 2.0):
+                return "text"
+            if task_type in ("sentiment_analysis", "nlp") and (avg_words >= 1.5 or avg_chars >= 15.0):
+                return "text"
 
         return "categorical"
 
@@ -193,8 +204,12 @@ def _profile_feature(series: pd.Series, dtype: str) -> FeatureProfile:
             fp.p25 = float(clean.quantile(0.25))
             fp.p50 = float(clean.quantile(0.50))
             fp.p75 = float(clean.quantile(0.75))
-            fp.skewness = float(stats.skew(clean))
-            fp.kurtosis = float(stats.kurtosis(clean))
+            if len(clean) >= 3 and not constant and float(clean.std()) > 0.0:
+                fp.skewness = float(stats.skew(clean))
+                fp.kurtosis = float(stats.kurtosis(clean))
+            else:
+                fp.skewness = 0.0
+                fp.kurtosis = 0.0
             fp.outlier_rate_iqr = _outlier_rate_iqr(series)
             fp.outlier_rate_zscore = _outlier_rate_zscore(series)
 
@@ -223,13 +238,14 @@ def _dataset_hash(df: pd.DataFrame) -> str:
 # 3. FUNGSI UTAMA PROFILING DATASET
 # =============================================================================
 
-def profile_dataset(df: pd.DataFrame, target_column: str = "") -> DatasetProfile:
+def profile_dataset(df: pd.DataFrame, target_column: str = "", task_type: str | None = None) -> DatasetProfile:
     """
     Fungsi Utama: Menghitung profil lengkap dataset tanpa mengubah isi data asli.
 
     Args:
         df: Dataframe dataset input (sifatnya immutable / read-only).
         target_column: Nama kolom target (label yang akan diprediksi). Defaults to empty string.
+        task_type: Tipe tugas proyek (opsional, membantu deteksi kolom teks untuk NLP/sentiment).
 
     Returns:
         DatasetProfile yang berisi seluruh statistik kolom dan level dataset.
@@ -241,7 +257,7 @@ def profile_dataset(df: pd.DataFrame, target_column: str = "") -> DatasetProfile
     for col in df.columns:
         if col == target_column:
             continue
-        dtype = _detect_dtype(df[col])
+        dtype = _detect_dtype(df[col], task_type=task_type)
         fp = _profile_feature(df[col], dtype)
         features.append(fp)
 

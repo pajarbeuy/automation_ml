@@ -15,7 +15,8 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from database import get_db
-from db_models import Dataset, PipelineConfig, WorkflowDecision, Project
+from db_models import Dataset, PipelineConfig, WorkflowDecision, Project, User
+from security import get_current_user, require_role, verify_project_access
 
 
 _PKG = str(Path(__file__).parent.parent.parent.parent / "packages" / "ml_engine")
@@ -26,7 +27,7 @@ if _PKG not in sys.path:
 from preprocessing.pipeline_builder import config_hash, get_pipeline_steps_description
 from profiling.profiler import FeatureProfile, DatasetProfile
 from schemas import PipelineConfigOut, PipelineValidationOut
-from .utils import features_from_profile_json
+from .utils import features_from_profile_json, read_csv_smart
 
 router = APIRouter(tags=["pipelines"])
 
@@ -40,17 +41,17 @@ router = APIRouter(tags=["pipelines"])
     response_model=PipelineConfigOut,
     status_code=status.HTTP_201_CREATED,
 )
-def generate_pipeline(project_id: str, db: Session = Depends(get_db)):
+def generate_pipeline(
+    project_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role(["admin", "data_scientist"])),
+):
     """
     Mengubah seluruh keputusan preprocessing (WorkflowDecisions) yang disetujui
     menjadi konfigurasi Pipeline Scikit-Learn berstruktur JSON.
     """
-    from db_models import Project
-
-    # 1. Validasi Project
-    project = db.query(Project).filter(Project.id == project_id).first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project tidak ditemukan")
+    # 1. Validasi Project & Akses Tenant
+    project = verify_project_access(project_id, db, current_user)
 
     # 2. Ambil Dataset Terakhir
     dataset = (
@@ -117,8 +118,13 @@ def generate_pipeline(project_id: str, db: Session = Depends(get_db)):
 # =============================================================================
 
 @router.get("/projects/{project_id}/pipeline", response_model=PipelineConfigOut)
-def get_pipeline(project_id: str, db: Session = Depends(get_db)):
+def get_pipeline(
+    project_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """Mengambil konfigurasi pipeline aktif dari database."""
+    verify_project_access(project_id, db, current_user)
     pc = db.query(PipelineConfig).filter(PipelineConfig.project_id == project_id).first()
     if not pc:
         raise HTTPException(status_code=404, detail="Belum ada pipeline yang dikonfigurasi")
@@ -130,18 +136,16 @@ def get_pipeline(project_id: str, db: Session = Depends(get_db)):
 # =============================================================================
 
 @router.post("/projects/{project_id}/pipeline/validate", response_model=PipelineValidationOut)
-def validate_pipeline(project_id: str, db: Session = Depends(get_db)):
+def validate_pipeline(
+    project_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_role(["admin", "data_scientist"])),
+):
     """
     Melakukan simulasi (dry-run) pembuatan pipeline tanpa melatih model.
     Memverifikasi apakah konfigurasi valid dan mengembalikan daftar langkah visual.
     """
-    from db_models import Project
-
-    import pandas as pd
-
-    project = db.query(Project).filter(Project.id == project_id).first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project tidak ditemukan")
+    project = verify_project_access(project_id, db, current_user)
 
     dataset = (
         db.query(Dataset)
@@ -176,7 +180,11 @@ def validate_pipeline(project_id: str, db: Session = Depends(get_db)):
         steps = get_pipeline_steps_description(pipeline)
 
         # Pemeriksaan Masalah Potensial
-        if not config.get("numeric_columns") and not config.get("categorical_columns"):
+        if (
+            not config.get("numeric_columns")
+            and not config.get("categorical_columns")
+            and not config.get("text_columns")
+        ):
             warnings.append("Tidak ada kolom fitur yang terpilih — pipeline mungkin kosong")
         if config.get("dropped_columns"):
             warnings.append(f"Kolom yang dibuang: {config['dropped_columns']}")
@@ -193,14 +201,19 @@ def validate_pipeline(project_id: str, db: Session = Depends(get_db)):
 # =============================================================================
 
 @router.get("/projects/{project_id}/scaling-preview")
-def get_scaling_preview(project_id: str, db: Session = Depends(get_db)):
+def get_scaling_preview(
+    project_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """
     Mengembalikan data distribusi histogram & statistik sebelum dan sesudah scaling
     untuk seluruh kolom numerik berdasarkan keputusan preprocessing aktif.
     """
-    import pandas as pd
     from eda.charts import scaling_preview
     from profiling.profiler import profile_dataset
+
+    project = verify_project_access(project_id, db, current_user)
 
     # 1. Ambil Dataset Terakhir
     dataset = (
@@ -216,11 +229,10 @@ def get_scaling_preview(project_id: str, db: Session = Depends(get_db)):
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="File CSV dataset tidak ditemukan pada storage")
 
-    df = pd.read_csv(file_path)
+    df = read_csv_smart(file_path)
 
     # 2. Ambil Profil Dataset & Target Column
-    project = db.query(Project).filter(Project.id == project_id).first()
-    target_col = (project.target_column if project else None) or "target"
+    target_col = project.target_column or "target"
     profile_obj = profile_dataset(df, target_column=target_col)
 
     # 3. Ambil Keputusan Preprocessing (Accepted / Overridden)

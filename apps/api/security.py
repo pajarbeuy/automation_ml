@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from config import settings
 from database import get_db
-from db_models.orm import ApiKey, Project, Tenant, User
+from db_models.orm import ApiKey, Dataset, Experiment, Project, Tenant, User, WorkflowDecision
 
 security_scheme = HTTPBearer(auto_error=False)
 
@@ -141,10 +141,6 @@ def get_or_create_default_user(db: Session) -> User:
         db.add(user)
         db.commit()
         db.refresh(user)
-    elif not verify_password("admin123", user.hashed_password):
-        user.hashed_password = hash_password("admin123")
-        db.commit()
-        db.refresh(user)
     return user
 
 
@@ -159,36 +155,63 @@ def get_current_user(
 ) -> User:
     """
     Authenticate user via Bearer JWT token or X-API-Key.
-    If no credentials supplied in debug/dev mode, gracefully provides the default workspace user.
+    Rejects unauthenticated or invalid credential requests with 401 Unauthorized.
     """
-    if x_api_key:
+    if x_api_key is not None:
         key_hash = hash_api_key(x_api_key)
         api_key_obj = (
             db.query(ApiKey)
             .filter(ApiKey.key_hash == key_hash, ApiKey.is_active == True)  # noqa: E712
             .first()
         )
-        if api_key_obj:
-            if api_key_obj.expires_at and api_key_obj.expires_at < datetime.datetime.now(
-                datetime.timezone.utc
-            ):
+        if not api_key_obj:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid API Key",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if api_key_obj.expires_at:
+            expires_at = api_key_obj.expires_at
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=datetime.timezone.utc)
+            if expires_at < datetime.datetime.now(datetime.timezone.utc):
                 raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED, detail="API Key has expired"
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="API Key has expired",
+                    headers={"WWW-Authenticate": "Bearer"},
                 )
-            user = db.query(User).filter(User.id == api_key_obj.user_id).first()
-            if user and user.is_active:
-                return user
+        user = db.query(User).filter(User.id == api_key_obj.user_id).first()
+        if not user or not user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="API Key owner is inactive or not found",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return user
 
     if auth and auth.credentials:
         payload = decode_access_token(auth.credentials)
         user_id = payload.get("sub")
-        if user_id:
-            user = db.query(User).filter(User.id == user_id).first()
-            if user and user.is_active:
-                return user
+        if not user_id:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Could not validate credentials",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        user = db.query(User).filter(User.id == user_id).first()
+        if not user or not user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="User account is inactive or not found",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return user
 
-    # Backward-compatible fallback for development / existing unauthenticated test runs
-    return get_or_create_default_user(db)
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Not authenticated",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 def require_role(allowed_roles: list[str]):
@@ -229,10 +252,49 @@ def verify_project_access(
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    if user.role != "admin" and project.tenant_id and user.tenant_id:
-        if project.tenant_id != user.tenant_id:
+    if user.role != "admin":
+        if not project.tenant_id or not user.tenant_id or project.tenant_id != user.tenant_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Access denied: Project belongs to another tenant",
             )
     return project
+
+
+def verify_dataset_access(
+    dataset_id: str,
+    db: Session,
+    user: User,
+) -> Dataset:
+    """Ensure dataset exists and belongs to a project accessible by the user."""
+    dataset = db.query(Dataset).filter(Dataset.id == dataset_id).first()
+    if not dataset:
+        raise HTTPException(status_code=404, detail="Dataset not found")
+    verify_project_access(dataset.project_id, db, user)
+    return dataset
+
+
+def verify_experiment_access(
+    experiment_id: str,
+    db: Session,
+    user: User,
+) -> Experiment:
+    """Ensure experiment exists and belongs to a project accessible by the user."""
+    exp = db.query(Experiment).filter(Experiment.id == experiment_id).first()
+    if not exp:
+        raise HTTPException(status_code=404, detail="Experiment tidak ditemukan")
+    verify_project_access(exp.project_id, db, user)
+    return exp
+
+
+def verify_decision_access(
+    decision_id: str,
+    db: Session,
+    user: User,
+) -> WorkflowDecision:
+    """Ensure decision exists and belongs to a project accessible by the user."""
+    decision = db.query(WorkflowDecision).filter(WorkflowDecision.id == decision_id).first()
+    if not decision:
+        raise HTTPException(status_code=404, detail="Decision not found")
+    verify_project_access(decision.project_id, db, user)
+    return decision

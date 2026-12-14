@@ -13,7 +13,9 @@ from __future__ import annotations
 # =============================================================================
 
 import io
+import logging
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -30,10 +32,19 @@ if _ENGINE_PATH not in sys.path:
 
 from config import settings
 from database import get_db
-from db_models import Artifact, Dataset, Experiment, PredictionLog, Project
+from db_models import Artifact, Dataset, Experiment, PredictionLog, Project, User
+from security import get_current_user, verify_project_access
 from serving.inference import load_pipeline, predict
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Model Serving & Inference"])
+
+
+def _safe_disposition_filename(raw_name: str, fallback: str) -> str:
+    """Sanitize filename for Content-Disposition headers (strip quotes, newlines, path separators)."""
+    base = Path(str(raw_name or fallback).replace("\\", "/")).name
+    clean = re.sub(r"[^A-Za-z0-9._-]", "_", base).lstrip(".")
+    return clean or fallback
 
 
 # ---------------------------------------------------------------------------
@@ -49,10 +60,12 @@ class PredictRequest(BaseModel):
 # Helper: Ambil Model Kandidat & Path Pipeline
 # ---------------------------------------------------------------------------
 
-def _get_candidate_and_pipeline(project_id: str, db: Session) -> tuple[Project, Experiment, str]:
-    project = db.query(Project).filter(Project.id == project_id).first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project tidak ditemukan")
+def _get_candidate_and_pipeline(
+    project_id: str,
+    db: Session,
+    current_user: User,
+) -> tuple[Project, Experiment, str]:
+    project = verify_project_access(project_id, db, current_user)
 
     candidate_exp = None
     if project.status and project.status.startswith("candidate:"):
@@ -74,10 +87,13 @@ def _get_candidate_and_pipeline(project_id: str, db: Session) -> tuple[Project, 
             detail="Belum ada model kandidat yang selesai dilatih untuk project ini. Silakan latih model terlebih dahulu.",
         )
 
-    # Cari file pipeline.pkl
+    # Cari file pipeline.pkl (cocokkan type 'pipeline' atau legacy 'model')
     model_artifact = (
         db.query(Artifact)
-        .filter(Artifact.experiment_id == candidate_exp.id, Artifact.type == "model")
+        .filter(
+            Artifact.experiment_id == candidate_exp.id,
+            Artifact.type.in_(["pipeline", "model"]),
+        )
         .first()
     )
 
@@ -104,9 +120,13 @@ def _get_candidate_and_pipeline(project_id: str, db: Session) -> tuple[Project, 
 # ---------------------------------------------------------------------------
 
 @router.get("/projects/{project_id}/models/candidate/schema")
-def get_candidate_schema(project_id: str, db: Session = Depends(get_db)):
+def get_candidate_schema(
+    project_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """Mengembalikan daftar fitur yang diharapkan model beserta metadata tipe data dan contoh nilai."""
-    project, candidate_exp, _ = _get_candidate_and_pipeline(project_id, db)
+    project, candidate_exp, _ = _get_candidate_and_pipeline(project_id, db, current_user)
 
     dataset = (
         db.query(Dataset)
@@ -119,7 +139,9 @@ def get_candidate_schema(project_id: str, db: Session = Depends(get_db)):
 
     raw_features = dataset.profile_json.get("features", [])
     dropped = (candidate_exp.config_json or {}).get("dropped_columns", [])
+    text_columns = set((candidate_exp.config_json or {}).get("text_columns", []))
     target = project.target_column
+    is_nlp_task = project.task_type in ("sentiment_analysis", "nlp")
 
     feature_schemas = []
     for f in raw_features:
@@ -127,9 +149,25 @@ def get_candidate_schema(project_id: str, db: Session = Depends(get_db)):
         if name == target or name in dropped:
             continue
 
-        dtype = "numeric" if f.get("dtype") == "numeric" else "categorical"
-        example_val = f.get("mean") if dtype == "numeric" else (f.get("top_category") or "")
-        categories = f.get("categories") or f.get("unique_values") or []
+        raw_dtype = f.get("dtype")
+        if raw_dtype == "numeric":
+            dtype = "numeric"
+        elif raw_dtype == "text" or name in text_columns or (is_nlp_task and raw_dtype == "categorical"):
+            dtype = "text"
+        else:
+            dtype = "categorical"
+
+        if dtype == "numeric":
+            example_val = f.get("mean")
+            categories = []
+        elif dtype == "text":
+            top_cats = f.get("top_categories") or []
+            example_val = f.get("top_category") or (top_cats[0].get("value") if top_cats else "")
+            categories = []
+        else:
+            top_cats = f.get("top_categories") or []
+            example_val = f.get("top_category") or (top_cats[0].get("value") if top_cats else "")
+            categories = f.get("categories") or f.get("unique_values") or [c.get("value") for c in top_cats if c.get("value") is not None]
 
         feature_schemas.append({
             "name": name,
@@ -217,12 +255,13 @@ def predict_live(
     payload: PredictRequest,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     """
     Menjalankan inferensi live pada data fitur mentah (raw JSON).
     Menerima 'features' (single row) atau 'instances' (batch rows).
     """
-    project, candidate_exp, pipeline_path = _get_candidate_and_pipeline(project_id, db)
+    project, candidate_exp, pipeline_path = _get_candidate_and_pipeline(project_id, db, current_user)
 
     if payload.features is None and payload.instances is None:
         raise HTTPException(status_code=422, detail="Kirimkan 'features' (objek) atau 'instances' (array)")
@@ -236,8 +275,9 @@ def predict_live(
         results = predict(pipeline, input_data, task_type=task_type, metrics=cv_metrics)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Gagal menjalankan inferensi: {exc}")
+    except Exception:
+        logger.exception("Live inference failed for project %s", project_id)
+        raise HTTPException(status_code=500, detail="Gagal menjalankan inferensi.")
 
     # Logging asinkron untuk monitoring data drift
     if payload.features is not None:
@@ -282,6 +322,7 @@ async def predict_batch_csv(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     """
     Menerima file CSV baru tanpa kolom target, menjalankan batch prediction,
@@ -289,7 +330,7 @@ async def predict_batch_csv(
     """
     import pandas as pd
 
-    project, candidate_exp, pipeline_path = _get_candidate_and_pipeline(project_id, db)
+    project, candidate_exp, pipeline_path = _get_candidate_and_pipeline(project_id, db, current_user)
     task_type = project.task_type or "classification"
 
     content = await file.read()
@@ -329,8 +370,9 @@ async def predict_batch_csv(
         preds = predict(pipeline, df_features, task_type=task_type, metrics=cv_metrics)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=f"Gagal validasi batch CSV: {exc}")
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Gagal memproses prediksi batch: {exc}")
+    except Exception:
+        logger.exception("Batch CSV inference failed for project %s", project_id)
+        raise HTTPException(status_code=500, detail="Gagal memproses prediksi batch.")
 
     # Logging asinkron sampel baris batch untuk monitoring data drift (hingga 500 baris)
     sample_records = [
@@ -357,7 +399,8 @@ async def predict_batch_csv(
             df_result["interval_upper"] = [p.get("interval_upper") for p in preds]
 
     output_csv = df_result.to_csv(index=False)
-    filename = f"predictions_{file.filename or 'data.csv'}"
+    safe_source = _safe_disposition_filename(file.filename or "data.csv", "data.csv")
+    filename = _safe_disposition_filename(f"predictions_{safe_source}", "predictions_data.csv")
 
     return Response(
         content=output_csv,
@@ -367,9 +410,13 @@ async def predict_batch_csv(
 
 
 @router.get("/projects/{project_id}/word-attribution")
-def get_model_word_attribution(project_id: str, db: Session = Depends(get_db)):
+def get_model_word_attribution(
+    project_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """Retrieve global positive and negative word attribution weights from candidate model."""
-    project, candidate_exp, pipeline_path = _get_candidate_and_pipeline(project_id, db)
+    project, candidate_exp, pipeline_path = _get_candidate_and_pipeline(project_id, db, current_user)
     try:
         pipeline = load_pipeline(pipeline_path)
         from assistant.text_explainer import extract_global_word_attributions
@@ -380,5 +427,6 @@ def get_model_word_attribution(project_id: str, db: Session = Depends(get_db)):
             "model_name": candidate_exp.model_name,
             **attributions,
         }
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to extract word attributions: {exc}")
+    except Exception:
+        logger.exception("Word attribution extraction failed for project %s", project_id)
+        raise HTTPException(status_code=500, detail="Failed to extract word attributions.")

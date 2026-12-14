@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from database import get_db
 from db_models import Project, User
 from schemas import ProjectCreate, ProjectOut, ProjectUpdate
-from security import get_current_user, verify_project_access
+from security import get_current_user, require_role, verify_project_access
 router = APIRouter(tags=["projects"])
 
 
@@ -14,7 +14,7 @@ router = APIRouter(tags=["projects"])
 def create_project(
     payload: ProjectCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role(["admin", "data_scientist"])),
 ):
     project = Project(
         name=payload.name,
@@ -35,10 +35,10 @@ def list_projects(
     current_user: User = Depends(get_current_user),
 ):
     query = db.query(Project)
-    if current_user.role != "admin" and current_user.tenant_id:
-        query = query.filter(
-            (Project.tenant_id == current_user.tenant_id) | (Project.tenant_id == None)  # noqa: E711
-        )
+    if current_user.role != "admin":
+        if not current_user.tenant_id:
+            return []
+        query = query.filter(Project.tenant_id == current_user.tenant_id)
     return query.order_by(Project.created_at.desc()).all()
 
 
@@ -56,7 +56,7 @@ def update_project(
     project_id: str,
     payload: ProjectUpdate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role(["admin", "data_scientist"])),
 ):
     project = verify_project_access(project_id, db, current_user)
     for field, value in payload.model_dump(exclude_none=True).items():
@@ -70,7 +70,7 @@ def update_project(
 def delete_project(
     project_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role(["admin", "data_scientist"])),
 ):
     project = verify_project_access(project_id, db, current_user)
     db.delete(project)

@@ -12,8 +12,9 @@ from sqlalchemy.orm import Session
 sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent / "packages" / "ml_engine"))
 
 from database import get_db
-from db_models.orm import Dataset, Experiment, Project, WorkflowDecision
+from db_models.orm import Dataset, Experiment, PipelineConfig, Project, User, WorkflowDecision
 from assistant import explain_recommendation, summarize_experiments, suggest_next_step
+from security import get_current_user, verify_project_access
 
 router = APIRouter(tags=["assistant"])
 
@@ -30,7 +31,10 @@ class RecommendationExplainRequest(BaseModel):
 
 
 @router.post("/assistant/explain-recommendation")
-def get_recommendation_explanation(payload: RecommendationExplainRequest):
+def get_recommendation_explanation(
+    payload: RecommendationExplainRequest,
+    current_user: User = Depends(get_current_user),
+):
     """Get natural language explanation for a preprocessing recommendation."""
     rec_dict = {
         "category": payload.category,
@@ -45,11 +49,13 @@ def get_recommendation_explanation(payload: RecommendationExplainRequest):
 
 
 @router.get("/projects/{project_id}/assistant/summary")
-def get_project_experiment_summary(project_id: str, db: Session = Depends(get_db)):
+def get_project_experiment_summary(
+    project_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     """Get structured natural language summary for a project's experiments."""
-    project = db.query(Project).filter(Project.id == project_id).first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
+    project = verify_project_access(project_id, db, current_user)
 
     experiments = (
         db.query(Experiment)
@@ -89,11 +95,10 @@ def get_next_step_guidance(
     project_id: str,
     current_page: str = "upload",
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     """Get contextual next-step guidance for the user."""
-    project = db.query(Project).filter(Project.id == project_id).first()
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
+    project = verify_project_access(project_id, db, current_user)
 
     dataset = (
         db.query(Dataset)
@@ -104,6 +109,11 @@ def get_next_step_guidance(
         db.query(WorkflowDecision)
         .filter(WorkflowDecision.project_id == project_id)
         .all()
+    )
+    pipeline_config = (
+        db.query(PipelineConfig)
+        .filter(PipelineConfig.project_id == project_id)
+        .first()
     )
     experiments = (
         db.query(Experiment)
@@ -117,7 +127,7 @@ def get_next_step_guidance(
         current_page=current_page,
         has_dataset=dataset is not None,
         has_decisions=len(decisions) > 0,
-        has_pipeline=len(decisions) > 0,
+        has_pipeline=pipeline_config is not None,
         has_experiments=len(experiments) > 0,
         candidate_selected=candidate_selected,
     )

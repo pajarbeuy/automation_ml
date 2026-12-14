@@ -7,7 +7,7 @@ from database import get_db
 from db_models.orm import User
 from jobs.queue import cancel_job, enqueue_job, get_job, list_project_jobs
 from schemas.schemas import JobEnqueueIn, JobOut
-from security import get_current_user, verify_project_access
+from security import get_current_user, require_role, verify_project_access
 
 router = APIRouter(prefix="/jobs", tags=["Distributed Asynchronous Jobs"])
 
@@ -15,7 +15,7 @@ router = APIRouter(prefix="/jobs", tags=["Distributed Asynchronous Jobs"])
 @router.post("/enqueue", response_model=JobOut, status_code=status.HTTP_202_ACCEPTED)
 def submit_job(
     body: JobEnqueueIn,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role(["admin", "data_scientist"])),
     db: Session = Depends(get_db),
 ):
     """Enqueue a long-running ML task asynchronously."""
@@ -44,6 +44,12 @@ def get_job_status(
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
 
+    if current_user.role != "admin" and (not job.tenant_id or job.tenant_id != current_user.tenant_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: Job belongs to another tenant",
+        )
+
     if job.project_id:
         verify_project_access(job.project_id, db, current_user)
 
@@ -53,13 +59,19 @@ def get_job_status(
 @router.post("/{job_id}/cancel", response_model=JobOut)
 def cancel_running_job(
     job_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role(["admin", "data_scientist"])),
     db: Session = Depends(get_db),
 ):
     """Request graceful cancellation of a pending or running job."""
     job = get_job(db, job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+
+    if current_user.role != "admin" and (not job.tenant_id or job.tenant_id != current_user.tenant_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: Job belongs to another tenant",
+        )
 
     if job.project_id:
         verify_project_access(job.project_id, db, current_user)

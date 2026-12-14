@@ -5,8 +5,9 @@ from sqlalchemy.orm import Session
 
 from database import get_db
 from db_models.orm import Dataset, MetaRunRecord, Project, User
-from recommendations.candidate_evaluator import generate_treatment_candidates
+from recommendations import generate_recommendations, generate_treatment_candidates
 from recommendations.meta_ranker import MetaFeatureExtractor, get_meta_ranker
+from routers.utils import dataset_profile_from_json, read_csv_smart
 from schemas.schemas import MetaRankReportOut, MetaTrainIn, MetaTrainOut
 from security import get_current_user, require_role, verify_project_access
 
@@ -38,11 +39,15 @@ def get_meta_learning_ranking(
 
     meta_features = MetaFeatureExtractor.extract(dataset.profile_json, project.task_type)
 
-    # Generate candidate strategies
+    # Reconstruct DatasetProfile & recommendations, then generate candidate strategies
+    task_type = project.task_type or "classification"
+    profile = dataset_profile_from_json(dataset.profile_json)
+    df = read_csv_smart(dataset.storage_uri)
+    recs = generate_recommendations(df, profile, task_type=task_type)
     candidates = generate_treatment_candidates(
-        profile=dataset.profile_json,
-        task_type=project.task_type,
-        target_col=project.target_column,
+        profile=profile,
+        recommendations=recs,
+        task_type=task_type,
     )
 
     ranker = get_meta_ranker()
@@ -105,6 +110,7 @@ def train_meta_learning_model(
 
 @router.get("/status")
 def get_meta_learning_status(
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """Inspect current meta-learning surrogate model state and dataset sample size."""

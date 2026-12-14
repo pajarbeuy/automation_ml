@@ -22,7 +22,6 @@ from security import (
     get_current_tenant,
     get_current_user,
     get_or_create_default_tenant,
-    get_or_create_default_user,
     hash_password,
     require_role,
     verify_password,
@@ -37,6 +36,13 @@ def register_user(
     db: Session = Depends(get_db),
 ):
     """Register a new user inside a tenant workspace."""
+    allowed_public_roles = {"data_scientist", "viewer"}
+    if body.role not in allowed_public_roles:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Public registration only permits roles: {sorted(allowed_public_roles)}",
+        )
+
     existing = db.query(User).filter((User.email == body.email) | (User.username == body.username)).first()
     if existing:
         raise HTTPException(
@@ -44,14 +50,13 @@ def register_user(
             detail="User with this email or username already exists",
         )
 
-    tenant_id = body.tenant_id
-    if not tenant_id:
-        default_tenant = get_or_create_default_tenant(db)
-        tenant_id = default_tenant.id
-    else:
-        tenant = db.query(Tenant).filter(Tenant.id == tenant_id).first()
-        if not tenant:
-            raise HTTPException(status_code=404, detail="Tenant workspace not found")
+    default_tenant = get_or_create_default_tenant(db)
+    if body.tenant_id and body.tenant_id != default_tenant.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot self-assign tenant on public registration; contact an administrator",
+        )
+    tenant_id = default_tenant.id
 
     user = User(
         email=body.email,
@@ -75,8 +80,6 @@ def login_user(
     """Authenticate with email and password to receive a JWT access token."""
     clean_email = body.email.strip()
     user = db.query(User).filter(User.email == clean_email).first()
-    if not user and clean_email.lower() in ("admin@automl.local", "default_admin"):
-        user = get_or_create_default_user(db)
 
     if not user or not verify_password(body.password, user.hashed_password):
         raise HTTPException(
