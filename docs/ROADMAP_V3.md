@@ -55,14 +55,14 @@ Provide end-to-end autonomous text sentiment analysis for tabular datasets conta
 - [x] Negation-preserving stopword tokenization (retaining negative indicators such as `not`, `never`, `tidak`, `bukan`).
 
 ### 9.3 NLP Preprocessing Recommendation & Candidate Strategy
-- [ ] Evidence-based text recommendation rules:
+- [x] Evidence-based text recommendation rules:
   - If vocabulary is large and documents are long $\rightarrow$ recommend sublinear TF-IDF scaling + unigram/bigram `(1, 2)` + `min_df=3`.
   - If documents are short and slang-heavy $\rightarrow$ recommend character n-grams and stopword retention.
-- [ ] Candidate Strategy Generation:
+- [x] Candidate Strategy Generation:
   - `Recommended`: Full clean + sublinear TF-IDF + bigram + min_df filtering.
   - `Baseline`: Basic CountVectorizer (unigrams only) + simple lowercasing.
   - `Alternative`: Typo-tolerant sublinear TF-IDF with character n-grams `(3, 5)`.
-- [ ] Fast 3-Fold Paired Cross-Validation candidate screening to evaluate empirical lift before training full ensembles.
+- [x] Fast 3-Fold Paired Cross-Validation candidate screening to evaluate empirical lift before training full ensembles.
 
 ### 9.4 NLP Estimator Tournament
 - [x] Estimator registry for text classification:
@@ -88,10 +88,10 @@ Provide end-to-end autonomous text sentiment analysis for tabular datasets conta
 - [x] Live Inference Playground UI tab for interactive sentence testing.
 - [x] Batch CSV text prediction with automated sentiment annotation and download.
 ### 9.7 Text & Vocabulary Drift Monitoring
-- [ ] Asynchronous prediction logging for incoming inference text payloads.
-- [ ] Out-Of-Vocabulary (OOV) rate calculation: percentage of tokens in production requests not seen during model training.
-- [ ] Document token length distribution drift (KS-Test on production vs baseline token lengths).
-- [ ] Sentiment distribution shift monitoring (PSI on predicted class proportions over time).
+- [x] Asynchronous prediction logging for incoming inference text payloads.
+- [x] Out-Of-Vocabulary (OOV) rate calculation: percentage of tokens in production requests not seen during model training.
+- [x] Document token length distribution drift (KS-Test on production vs baseline token lengths).
+- [x] Sentiment distribution shift monitoring (PSI on predicted class proportions over time).
 
 ---
 

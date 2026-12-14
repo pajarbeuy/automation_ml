@@ -30,15 +30,20 @@ Return EDA metadata and visualization references.
 ### GET /api/datasets/{dataset_id}/recommendations
 Return recommendations.
 
-### POST /api/recommendations/{recommendation_id}/decision
-Accept/reject/override a recommendation.
+### POST /api/projects/{project_id}/decisions
+Accept/reject/override a recommendation scoped to a project (primary endpoint, upserts by category + column).
+*(Legacy endpoint `POST /api/recommendations/decision` also requires `project_id` in payload.)*
 
 Request:
 
 ```json
 {
-  "action": "median_imputation",
-  "reason": "Distribution is skewed and outliers are present."
+  "recommendation_id": "rec-uuid",
+  "category": "missing_value",
+  "column_name": "age",
+  "selected_action": "median_imputation",
+  "status": "accepted",
+  "rationale": "Distribution is skewed and outliers are present."
 }
 ```
 
@@ -75,14 +80,14 @@ Run randomized hyperparameter tuning search for candidate models.
 ### GET /api/experiments/{experiment_id}/artifacts
 List artifacts.
 
-### GET /api/artifacts/{artifact_id}
-Download/stream artifact through authorized access.
+### GET /api/experiments/{experiment_id}/download/{artifact_type}
+Download/stream specific artifact (`pipeline`, `config`, `metrics`) through authorized access.
 
-### GET /api/experiments/{experiment_id}/export/python
-Download standalone reproducible Python training code.
+### GET /api/experiments/{experiment_id}/code
+Download standalone reproducible Python training code (`.py`).
 
-### GET /api/experiments/{experiment_id}/export/report
-Download standalone comprehensive HTML experiment report.
+### GET /api/projects/{project_id}/report
+Download standalone comprehensive HTML experiment report (`.html`).
 
 ## Model Serving & Live Inference
 
@@ -99,10 +104,13 @@ Execute live model prediction on raw JSON features.
 ### POST /api/projects/{project_id}/predict/batch-csv
 Upload CSV containing feature columns, run inference on all rows, and return enriched CSV with `prediction`, `confidence`, and regression interval columns.
 
+### GET /api/projects/{project_id}/word-attribution
+Return global positive and negative word attribution weights for the candidate NLP/sentiment model.
+
 ## Model & Data Drift Monitoring
 
 ### GET /api/projects/{project_id}/drift
-Compute and return real-time feature drift analysis between training baseline and production inference logs using KS-Test, Wasserstein Distance, and PSI.
+Compute and return real-time feature drift analysis between training baseline and production inference logs using KS-Test & Wasserstein Distance (numeric), PSI (categorical), and OOV Rate & Token Length Shift (text/NLP).
 
 ### POST /api/projects/{project_id}/drift/simulate
 Simulate production traffic (`normal` or `drifted`) for demonstration and testing.
@@ -118,8 +126,11 @@ Return distribution histogram comparison (Original vs Scaled) for numerical colu
 ### POST /api/assistant/explain-recommendation
 Return rule-based plain English and Indonesian explanation for a preprocessing recommendation.
 
-### GET /api/assistant/guidance
+### GET /api/projects/{project_id}/assistant/next-step
 Return context-aware next step guidance for the user's current project state.
+
+### GET /api/projects/{project_id}/assistant/summary
+Return structured natural language summary of project experiments.
 
 ## API design rules
 
