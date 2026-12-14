@@ -4,6 +4,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pandas as pd
+
 _PKG = str(Path(__file__).parent.parent.parent / "packages" / "ml_engine")
 
 if _PKG not in sys.path:
@@ -12,10 +14,8 @@ if _PKG not in sys.path:
 from profiling.profiler import DatasetProfile, FeatureProfile
 
 
-def read_csv_smart(path_or_buf) -> "pd.DataFrame":
+def read_csv_smart(path_or_buf) -> pd.DataFrame:
     """Read a CSV file with automatic fallback for semicolon/tab delimiters."""
-    import pandas as pd
-
     df = pd.read_csv(path_or_buf)
     if len(df.columns) == 1 and any(sep in str(df.columns[0]) for sep in (";", "\t")):
         if hasattr(path_or_buf, "seek"):

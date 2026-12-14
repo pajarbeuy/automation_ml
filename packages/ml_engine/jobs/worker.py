@@ -5,7 +5,7 @@ import logging
 import threading
 import time
 import uuid
-from typing import Callable
+from typing import Any, Callable
 
 from jobs.task_registry import get_task_handler
 
